@@ -420,8 +420,8 @@ operator's note on reloading saved intents rather than re-planning stands). Not 
 
 **Plan approved 2026-12-22 with changes; split into three stages, each reviewed:**
 **PC.4a** spec v3.14, the id fix, the SimVenue split -> **PC.4b** the store -> **PC.4c** the
-restart. **Status: PC.4a COMPLETE 2026-12-22 (207a525). PC.4b built 2026-12-22, committed
-as WIP for review, breaks pending (record below). PC.4c not started.** PC.4a: docs committed (1bca465). Id fix, test first: the new
+restart. **Status: PC.4a COMPLETE 2026-12-22 (207a525). PC.4b COMPLETE 2026-12-22 (record
+below). Next: PC.4c, the restart -- not started.** PC.4a: docs committed (1bca465). Id fix, test first: the new
 `tests/golden/test_intent_ids.py` (two instruments closing at the same instant, two
 decisions for gold, both modes) failed 4/4 before the fix -- one fill, identical ids --
 and passes after; ids are now `<strategy>:<processed symbol>@<close>:<target symbol>:<index>`.
@@ -557,6 +557,15 @@ cursor): 4 -- tests/unit/test_engine_records.py: TestVenueCursor::test_a_cursor_
 on_disk (its store holds a Decimal). R5, R7, R8, R9, R11, R15, R18, R19: unchanged -- the
 new run-store, cursor, manifest and failed-create tests store no Decimal, never contend for
 the lock, never append after a failure, end every file with LF and change no byte.
+
+**PC.4b breaks RUN 2026-12-22** (after WIP bd10b19; hardened runner: one anchor replaced once,
+no bytecode, caches cleared, full suite, failing tests compared BY NAME with the predictions
+above, file restored and SHA-256 checked -- every restore identical). **All ten EXACT by
+name:** R5 3/3, R6 33/33 (the rechecked figure), R7 4/4, R8 2/2, R9 2/2, R11 5/5, R15 4/4,
+R18 3/3, R19 3/3, R20 4/4. The per-step rebuild test added after the build has now been
+seen failing, under R8, R9 and R15 (by a break, not before the build). Suite after: 978
+passed, 0 failed, 1 skipped (the symbolic-link test, Linux only on this account).
+**PC.4b COMPLETE 2026-12-22.** Next: PC.4c.
 
 **For PC.4c (operator, 2026-12-22; spec §5.3 v3.14):** a bar the engine died in the middle
 of is finished on restart only if no newer bar, of any symbol, has closed since; otherwise

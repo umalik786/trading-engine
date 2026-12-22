@@ -98,6 +98,86 @@ the ask; gap filled at the stop; stop slippage dropped; re-entry after a stop-ou
 netting realising oldest first; round turn charged on the close, including the
 netting flip; store not reloaded on restart).
 
+**Decisions 2026-12-22 (operator), for PC.3; spec v3.13:**
+- **A. A stop-only change never increases a position.** Weight unchanged, stop moved:
+  tightened (higher for a long, lower for a short) -> move every ticket's stop, keep the
+  lots; widened -> re-size from current equity and the new distance, and reduce if the
+  risk budget requires it, never increase. A weight change (with or without a stop
+  change) re-sizes as before. **Amends decision 2 of 2026-11-25.**
+- **B. An entry whose stop is already on the wrong side when it would fill is rejected
+  by `SimBroker`**, as MT5 rejects an invalid stop: no fill, the rejection logged, and
+  the target counts as consumed (as after a stop-out). **UNVERIFIED against the venue**
+  (that MT5 rejects rather than opens and stops out, and against which price).
+- **PC.3 plan approved 2026-12-22 with changes (operator).** Recorded in spec v3.13
+  (§2.8 `stop_fill_price`, §2.10 table and Stops):
+  - **Case 1:** the operator recomputes 3c.3's L3, L4 and the long-stop and short-stop
+    runs (sized from the raw distance; decision 6 changes them). **The engine's values
+    are not shown to the operator, failure messages included:** those four cases skip,
+    "awaiting operator figure", until the figures arrive.
+  - **Case 2:** a consumed target is identical by symbol, direction and stop (not
+    weight), as decision 4 says.
+  - **Case 3:** any target with a different direction or stop, flat included, clears it.
+  - **Case 4:** a stop change the venue rejects is logged, the old stop stays, and the
+    rejected stop is NOT recorded as the stop in force, so restating the target retries.
+    UNVERIFIED.
+  - **Case 5:** estimated entry already beyond the stop at sizing -> sized to zero with
+    a note, NOT consumed (no order sent; sized again next bar, as in PC.2).
+  - **Case 6:** a rollover strictly inside a bar in which a stop fired -> run refused.
+  - **Case 7:** swap is left out of the overrun.
+  - **Case 8:** a stop change while an opening order is unfilled -> `PlanError`; added to
+    the orchestrator note.
+  - **Case 9:** triggers and gap tests use `executable_price` (the corrected spread),
+    never the raw bar spread, which is the bar's minimum. **Any remaining understatement
+    favours shorts.**
+  - **Short stops (addition 1):** gap test and gap fill on the ASK at the open; a fill at
+    the stop itself adds no spread again. Held break: short gap filled at the bid open.
+  - **Netting flip into a stop target (addition 2):** two orders, close then open, so a
+    decision-B rejection leaves both modes flat. Tested under both modes.
+  - **Consumed with lots held (addition 4):** no new orders; the held lots are not closed.
+  - **Overrun (addition 5):** tickets whose stop moved after entry are flagged; no risk
+    budget -> no overrun (absent, not zero).
+  - **Adding a stop (addition 6):** attach, re-size, only ever reduce, whatever the old
+    weight (a stop target's weight is +-1 by 3c.3 decision C). Removing a stop: refused.
+  - **Stop fill timestamp (addition 7):** the bar's open, `ts_open`. Exact for a gap; an
+    APPROXIMATION inside the bar (the true time lies in [open, close) and is unknown),
+    consistent with the rollover rule, which treats the position as gone before the
+    bar's close.
+- **PC.3 status: docs committed 2026-12-22; tests first next (shown failing, then stop
+  for the operator).**
+- **Orchestrator note (case 8):** a stop change while the symbol's opening order is still
+  unfilled is refused with `PlanError`; decide there whether to wait.
+
+**PC.1/PC.2 held breaks, RUN 2026-12-22 against the predictions written above** (hardened
+runner: one anchor replaced once, no bytecode, caches cleared, full suite, file restored
+and SHA-256 checked; every break caught by at least one test, no golden figure moved).
+The written predictions are left as they were. Results:
+
+| Break | Written | Actual | |
+|---|---|---|---|
+| B1 close newest first | 8 | 11 | MISS |
+| B2 hedging flip as one opposite order | 4 | 7 | MISS |
+| B4 closes that name no ticket | 9 | 12 | MISS |
+| B5 round turn on every fill | 2 | 2 | exact |
+| B6 netting flip charged on its whole quantity | 2 | 2 | exact |
+| B7 3c.3 hold rule restored | 4 | 4 | exact |
+| B8 stop left out of identical | 1 | 1 | exact |
+| B9 held with nothing committed | 1 | 1 | exact |
+
+Causes, all understood:
+- **B1** (+3): the written list overlooked two PC.1 tests that read ticket ORDER
+  (ledger `test_each_opening_fill_is_its_own_ticket_at_its_own_price`, SimBroker
+  `test_opening_orders_get_new_tickets_in_sequence`); and PC.2, written after the
+  prediction, added the hedging rebalancing wiring test, which closes oldest first.
+- **B2** (+3): PC.2 added two hedging commission wiring tests that reach the flip
+  (`BothDirectionsError` at bar 4); and `TestPlanIdentifiers::test_client_order_ids_count_
+  the_orders_in_plan_order` builds the same flip plan and expects ids :0, :1, :2 -- one
+  collapsed order has only :0. Overlooked when the prediction was written.
+- **B4** (+3): PC.2 added the two hedging commission wiring tests and the hedging
+  rebalancing wiring test, all of which close tickets.
+Before running, re-checked predictions were written to a scratch file (B1 11, B2 6, B4 12,
+the rest unchanged): B1 and B4 matched them exactly as sets of tests; B2 missed even the
+re-checked one by the client-id test. Recorded as a record of misses, not as a pass.
+
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 
 - **Tests first, shown failing:** 92 red against stubs, every one for the right reason

@@ -1,7 +1,8 @@
 # Strategy-Agnostic Trading Engine — Architecture Specification
 
 **Status:** design document, pre-implementation
-**Version:** 3.12 — position conventions (2026-11-25): netting and hedging behind one position book (new §2.10); `Order` names the ticket it closes and carries the stop the venue executes, `Fill` names its ticket and trigger (§2.1); the broker executes stops and reports its position mode (§2.7); `fees` knows the opening quantity, and the cost model prices stop fills and the loss per lot at a stop (§2.8); the sizer receives that loss (§2.5); the engine's persisted state (new §5.4); a build step between phases 3 and 4 (§9). Take-profit is refused until phase 6. (The 2026-11-23 amendments to §2.1 and §2.5, phase 3c.3, were dated in place without a version.)
+**Version:** 3.13 — stop rules for phase PC.3 (operator, 2026-12-22): a stop-only change never increases a position (§2.10, amending the rebalancing rule); an entry whose stop is already on the wrong side when it would fill is rejected by `SimBroker`, logged, and consumes its target (§2.7), UNVERIFIED against the venue; stop triggers and gap fills priced through `executable_price`, a short's on the ask (§2.8); a netting flip into a target with a stop is two orders (§2.10); the stop-out rules and their open cases (§2.10).
+**Previous:** 3.12 — position conventions (2026-11-25): netting and hedging behind one position book (new §2.10); `Order` names the ticket it closes and carries the stop the venue executes, `Fill` names its ticket and trigger (§2.1); the broker executes stops and reports its position mode (§2.7); `fees` knows the opening quantity, and the cost model prices stop fills and the loss per lot at a stop (§2.8); the sizer receives that loss (§2.5); the engine's persisted state (new §5.4); a build step between phases 3 and 4 (§9). Take-profit is refused until phase 6. (The 2026-11-23 amendments to §2.1 and §2.5, phase 3c.3, were dated in place without a version.)
 **Previous:** 3.11 — §2.8: `executable_price` is the quoted price adjusted for spread, used to value open positions; `fill_price` adds slippage, and puts the fill on the price grid rounded against the trader. Slippage never enters valuation, because the firm measures equity at quoted prices and phase 4's limits must use the same equity
 **Previous:** 3.10 — records verification results from 2026-11-17: §10 items 1, 3 and 4 answered; A.6 notes FTMO's non-genuine index history, `bars_genuine_from`, and `price_basis: bid` confirmed by `chart_mode`
 **Previous:** 3.9 — `CostModel.financing` takes an explicit half-open time window instead of a `Bar` (§2.8). A bar cannot express whether a rollover happened, because that depends on where time was before it
@@ -301,6 +302,8 @@ class Broker(Protocol):
 
 *Amended 2026-11-25 (position conventions, v3.12).* **The broker executes stops.** A stop loss is attached to the position when it opens (`Order.stop_loss`) and lives at the venue, as it does on MT5's server; the engine never watches prices to close a position itself. `SimBroker` executes it each bar after that bar's fills, at the price `CostModel.stop_fill_price` gives (§2.8), and reports it as a fill with `trigger="stop_loss"`. The same strategy, sizer and position book therefore run unchanged in both wirings. `SimBroker` behaves as the configured position mode does: on a hedging simulation an opposite order that names no ticket opens an opposite position, exactly as MT5 would, so an engine that forgets to name tickets shows up as a broken invariant (§2.10) rather than being netted for it.
 
+*Amended 2026-12-22 (operator decision B, v3.13).* **An entry whose stop is already on the wrong side is rejected.** If, at the price the opening order would fill at, its `stop_loss` is already reached (a long's stop at or above the bid, a short's at or below the ask), `SimBroker` rejects the order as MT5 rejects a position opened with an invalid stop: no fill, no position. The rejection is logged as fully as a fill, and the target that produced the order counts as **consumed**, exactly as after a stop-out (§2.10). **UNVERIFIED against the venue:** that MT5 rejects rather than opens and immediately stops out, and which price it compares the stop with, have not been checked on FTMO.
+
 ### 2.8 Cost model
 
 ```python
@@ -342,7 +345,22 @@ class CostModel(Protocol):
     def stop_fill_price(
         self, held: Literal["long", "short"], bar: Bar, stop: Decimal
     ) -> Optional[Decimal]:
-        """v3.12. None if `bar` does not reach the stop. A long's stop is
+        """v3.13 (2026-12-22): every price below is an EXECUTABLE price
+        (`executable_price`, the corrected spread), never the raw bar spread,
+        which is the bar's minimum. A long's stop is reached when the
+        executable sell price at the bar's low <= stop; a short's when the
+        executable buy price (the ask) at the bar's high >= stop. Gap: a long
+        whose executable sell price at the open is already <= stop fills
+        there; a short whose ASK at the open is already >= stop fills there.
+        Otherwise the fill is the stop itself, which is already a price on
+        the closing side, so no spread is added again. Then slippage against
+        the trader and the grid rounded against the trader. Any spread
+        understatement that remains favours SHORTS (their trigger and gap
+        tests read the ask). The fill's timestamp is the bar's open: exact
+        for a gap, an approximation inside the bar, where the true time is
+        unknown.
+
+        v3.12 text follows. None if `bar` does not reach the stop. A long's stop is
         reached when the bid's low <= stop, a short's when the ask's high
         >= stop (MT5 triggers on bid and ask respectively). The fill is the
         stop, or the bar's open if the bar opens beyond it (a gap), then
@@ -424,7 +442,7 @@ class PositionBook(Protocol):
 | Increase | one order for the difference | a new ticket |
 | Reduction | one order for the difference | closing orders naming tickets, **oldest first**, the last one partly |
 | To flat | one order | close every ticket |
-| Flip | one order through zero | close every ticket, then open the new direction: two orders, closes first |
+| Flip | one order through zero; **two orders, close then open, when the new target has a stop** (v3.13) | close every ticket, then open the new direction: two orders, closes first |
 | Realised P&L | average cost (one bounded division on partial closes) | per ticket: (close − open) × lots × contract size, no division |
 
 **Invariants.** The engine never holds both directions in one symbol, under either mode; the ledger asserts it and a breach halts. Under both modes equity and total P&L are identical for any sequence of targets; only the realised/unrealised split differs (average cost against oldest-first), so a limit anchored to balance (§6.5) depends on the mode.
@@ -433,7 +451,20 @@ class PositionBook(Protocol):
 
 **Rebalancing.** A target identical to the one that sized the position (same weight, same stop) is held; a changed target is re-sized from current equity and the difference planned as above. A quantity target always plans the difference.
 
+*Amended 2026-12-22 (operator decision A, v3.13).* **A stop-only change never increases a position.** When the weight is unchanged and only the stop moves: a **tightened** stop (closer to the position's side: higher for a long, lower for a short) moves every open ticket's stop and keeps the lots; a **widened** stop re-sizes from current equity and the new risk distance, and if that size is smaller the difference is reduced (hedging: oldest first) — but a larger size is never ordered. A change of weight, or of weight and stop together, is re-sized as above and may increase.
+
 **Stops.** A stop belongs to the symbol's target: a changed stop moves every open ticket's stop (`Broker.modify_stop`). A stop-out **consumes** its target: an identical target afterwards sizes to zero with a `stopped_out` note, and a changed target re-enters.
+
+*Amended 2026-12-22 (operator, v3.13; phase PC.3).*
+- **Identical, for a consumed target, means symbol, direction and stop** — not weight: the same stop at another weight stays consumed. Any target with a different direction or stop, a flat one included, clears the consumption.
+- **Consumed with lots still held** (a rejected add, decision B): no new orders for that target; the held lots are NOT closed.
+- **Estimated entry already beyond the stop at sizing time** (the deciding bar's executable entry price on the wrong side of the stop): sized to zero with a note, and NOT consumed — no order was sent, so it is sized again on the next bar.
+- **A stop change the venue rejects** (a tightened stop already beyond the current price; MT5 rejects such a modify, UNVERIFIED): logged, the old stop stays in force, and the rejected stop is NOT recorded as the target's stop, so restating the target retries the change.
+- **A stop added to a position that had none:** attached to every ticket, then re-sized, only ever reducing. **Removing a stop** from a position that has one is refused for now.
+- **A netting flip into a target with a stop is two orders, close then open**, so that a decision-B rejection of the opening order leaves the account flat under either mode, as it does under hedging.
+- **A rollover strictly inside a bar in which a stop fired** cannot be ordered against the stop, so the run is refused. (Never on M15 bars.)
+- **Overrun** = actual loss minus the loss the ticket was sized for, swap excluded (reported separately). A ticket whose stop was moved after entry is FLAGGED, so it can be left out of fill-quality figures. A ticket sized without a risk budget (no stop at sizing) has NO overrun — absent, not zero.
+- **A stop change while an opening order for the symbol is still unfilled** is refused (`PlanError`), as a reduction into unfilled lots is (PC.1); the orchestrator design decides whether to wait.
 
 ---
 

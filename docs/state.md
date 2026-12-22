@@ -6,7 +6,8 @@ before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
-2026-12-22.** **Next: PC.4** (persistent store, restartable harness), then PC.5 (exit);
+2026-12-22.** **Next: PC.4** (persistent store, restartable harness) in three stages,
+PC.4a/b/c (plan approved 2026-12-22; PC.4a in progress), then PC.5 (exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
@@ -414,6 +415,54 @@ P10. Recorded as such, not as tests-first.
 -0.25 at stop 3065.50, runs 22315.825 and -2406.125); P1-P13 all exact by name; 860
 passed, 0 failed, 0 skipped. **Next: PC.4** (persistent store, restartable harness; the
 operator's note on reloading saved intents rather than re-planning stands). Not started.
+
+### PC.4 — persistent store and restartable harness (operator, 2026-12-22)
+
+**Plan approved 2026-12-22 with changes; split into three stages, each reviewed:**
+**PC.4a** spec v3.14, the id fix, the SimVenue split -> **PC.4b** the store -> **PC.4c** the
+restart. **Status: PC.4a in progress; PC.4b and PC.4c not started.**
+
+Design decisions (spec v3.14, §5.2-§5.4):
+1. **On restart, replay venue events BEFORE sending any saved order.** Then check each
+   unsent order: a close with nothing left to close is cancelled and recorded with the
+   reason; a saved close must never open a position, in either mode.
+2. **Operator decision:** saved orders are never re-planned, but an unsent OPENING order is
+   cancelled and recorded if a newer bar for its symbol has closed since the decision; its
+   target then counts as not fully applied, so a restated target is sized again, not held.
+   Tests: the one-bar-downtime test for order :1 uses two closes; a second where :1 is an
+   opening order and is cancelled.
+3. **The id names the processed bar's symbol:** two bars closing at the same time gave the
+   same id to two decisions for one symbol (the second order dropped). The watermark is a
+   (symbol, close time) pair.
+4. **Each venue event, all its effects and the new cursor are ONE record.**
+5. **Every state change that sends no order is saved:** clearing a consumed target (flat
+   included), tightening, holding, notes.
+6. **Stop moves:** saved but showing at the venue neither the new stop nor a rejection ->
+   never sent, so sent; a move that reached only some tickets is completed.
+7. **Two store types, one interface:** file and memory (batches need not sync); restart
+   tests use the file.
+8. **A partial last line halts**, saying it was an unfinished write, not a corrupt record.
+9. **For phase 7:** resuming with open positions after a code fix (a changed commit halts),
+   and a manual recovery procedure.
+Open cases resolved as recommended: stop moves are intent actions; strategies stay pure
+(no hidden counters; `ScriptedTargets` keyed by bar time, built in PC.4c); no decisions for
+bars missed while down; replay only, no snapshots; sync on every event (slowdown measured
+and reported); the cursor is an exact event number in the backtest and `last_reconciled_ts`
+live; entry commission rebuilt from the deal ledger; notes saved as events; no automatic
+recovery; rollovers and marking move into SimVenue; one store per run, the header carrying
+the manifest hash. The store goes in `src/` (`persistence/state_store.py`); the split
+harness stays in `tests/` until the orchestrator is designed.
+
+**PC.4c, for later:** kill the run at EVERY bar and EVERY death point of the scenario, not
+a sample, both modes; one test where a separate process is really killed. Breaks to hold
+(predictions before any run): R1 restart re-plans saved intents; R2 store not reloaded;
+R3 cursor not saved; R4 intent written after submitting; R5 a partial last line silently
+dropped; R6 decimals as floats; R7 why-consumed not saved; R8 rejected stop moves not
+saved; R9 stop-moved flags not saved; R10 venue rebuilt on restart; R11 checksums not
+checked; R12 a stop move retried within the same bar; R13 a saved close sent after its
+position is gone; R14 the cursor saved apart from its effects; R15 clearing a consumed
+target not saved; R16 an old opening order sent; R17 ids without the processed bar's
+symbol.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

@@ -1,7 +1,8 @@
 # Strategy-Agnostic Trading Engine — Architecture Specification
 
 **Status:** design document, pre-implementation
-**Version:** 3.13 — stop rules for phase PC.3 (operator, 2026-12-22): a stop-only change never increases a position (§2.10, amending the rebalancing rule); an entry whose stop is already on the wrong side when it would fill is rejected by `SimBroker`, logged, and consumes its target (§2.7), UNVERIFIED against the venue; stop triggers and gap fills priced through `executable_price`, a short's on the ask (§2.8); a netting flip into a target with a stop is two orders (§2.10); the stop-out rules and their open cases (§2.10).
+**Version:** 3.14 — persisted engine state and restart (operator, 2026-12-22; phase PC.4): the intent id names the bar being processed (§5.2); restart reloads saved intents and replays venue events before sending anything (§5.3); §5.4 rewritten for PC.3's state, with stop moves as intent actions, atomic event records, two store types and the damaged-file rules.
+**Previous:** 3.13 — stop rules for phase PC.3 (operator, 2026-12-22): a stop-only change never increases a position (§2.10, amending the rebalancing rule); an entry whose stop is already on the wrong side when it would fill is rejected by `SimBroker`, logged, and consumes its target (§2.7), UNVERIFIED against the venue; stop triggers and gap fills priced through `executable_price`, a short's on the ask (§2.8); a netting flip into a target with a stop is two orders (§2.10); the stop-out rules and their open cases (§2.10).
 **Previous:** 3.12 — position conventions (2026-11-25): netting and hedging behind one position book (new §2.10); `Order` names the ticket it closes and carries the stop the venue executes, `Fill` names its ticket and trigger (§2.1); the broker executes stops and reports its position mode (§2.7); `fees` knows the opening quantity, and the cost model prices stop fills and the loss per lot at a stop (§2.8); the sizer receives that loss (§2.5); the engine's persisted state (new §5.4); a build step between phases 3 and 4 (§9). Take-profit is refused until phase 6. (The 2026-11-23 amendments to §2.1 and §2.5, phase 3c.3, were dated in place without a version.)
 **Previous:** 3.11 — §2.8: `executable_price` is the quoted price adjusted for spread, used to value open positions; `fill_price` adds slippage, and puts the fill on the price grid rounded against the trader. Slippage never enters valuation, because the firm measures equity at quoted prices and phase 4's limits must use the same equity
 **Previous:** 3.10 — records verification results from 2026-11-17: §10 items 1, 3 and 4 answered; A.6 notes FTMO's non-genuine index history, `bars_genuine_from`, and `price_basis: bid` confirmed by `chart_mode`
@@ -229,6 +230,8 @@ class Strategy(Protocol):
 ```
 
 The purity constraint is what makes everything else possible: it's testable in isolation, identical in backtest and live, and trivially replayable.
+
+*v3.14 (PC.4):* purity is also what makes a restart possible: the engine rebuilds a strategy's inputs by warm-up (§5.3) and keeps nothing of its internal state, so a strategy that counts its own calls or keeps hidden counters is outside the contract. Test strategies used across a restart are keyed by bar time (`ScriptedTargets`, §7.1).
 
 ### 2.5 Position sizer
 
@@ -582,6 +585,8 @@ The **broker** is authoritative for positions and account equity. The **local st
 
 *v3.12 (PC.1, 2026-11-25):* one intent can now produce several orders (closing two tickets, or a hedging flip, §2.10). They share the intent's `intent_id`; each order's `client_order_id` is that id followed by `:n`, n counting from 0 in plan order. Still deterministic, and no two orders share one.
 
+*v3.14 (PC.4, operator 2026-12-22):* **the intent id names the bar being processed**: strategy name, the processed bar's symbol and close time, the target's symbol, and the intent index. Without the processed bar's symbol, two bars closing at the same instant (two instruments) gave the same id to two different decisions for one symbol, and the second order was dropped as a duplicate. For the same reason the engine's restart watermark is a (symbol, close time) pair, not a time alone.
+
 ### 5.3 Startup reconciliation
 
 Before the first bar is processed, in order:
@@ -595,19 +600,38 @@ Before the first bar is processed, in order:
 
 This routine is absent from the reference framework and is the most likely cause of a real-money incident.
 
+*v3.14 (PC.4, operator 2026-12-22): resuming the engine's own intents.* After loading the store and before sending anything:
+
+1. **Replay every venue event after the saved cursor** (fills, stop-outs, rejections), applying each exactly once.
+2. **Then check each saved order not yet sent.** Saved orders are NEVER re-planned (operator, 2026-11-25). A **close** with nothing left to close is cancelled and recorded with the reason; a saved close must never open a position, under either mode. An **opening** order is cancelled and recorded if a newer bar for its symbol has closed since its decision (operator decision, 2026-12-22); its target then counts as not fully applied, so a restated target is sized again rather than held.
+3. **Stop moves** are intent actions too: an attempt saved but showing at the venue neither the new stop nor a rejection was never sent, and is sent; a move that reached only some tickets is completed on the rest.
+4. Only then are the remaining saved orders sent, and the engine resumes deciding from the bar after its watermark. Bars that closed while it was down are not re-decided.
+
 ### 5.4 Persisted engine state
 
-*Added 2026-11-25 (position conventions, v3.12).* What the engine must record itself, because the broker cannot give it back. Written on every change, not on shutdown, and used by the backtest wiring too, so that a mid-run restart (§7.3) is testable before any live adapter exists.
+*Added 2026-11-25 (v3.12); rewritten 2026-12-22 (v3.14, PC.4) for the state PC.3 added.* What the engine must record itself, because the broker cannot give it back. Written on every change, not on shutdown, and used by the backtest wiring too, so that a mid-run restart (§7.3) is testable before any live adapter exists.
 
-| Persisted | Why |
+| Saved (engine-owned) | Lost, it would... |
 |---|---|
-| **Intent log**, written BEFORE submitting: intent id, client order id, symbol, side, lots, open or close of which ticket, status (pending, submitted, confirmed, rejected), the broker's order, deal and position ids | A.5: no reliable caller-supplied id on MT5; after a crash, intents are matched to deals |
-| **The target that sized each symbol** (weight, stop) | Rebalancing (§2.10) compares a new target with it; losing it would re-size on restart |
-| **Stopped-out targets** | Losing them would re-enter a consumed target on restart |
-| **Ticket → intent links** | Which decision opened which position: audit, decision log |
-| **`last_reconciled_ts`** and the **deal ledger** (each deal's commission, swap and profit as reported) | A.4 reconciliation |
+| **Intents**, written BEFORE anything is sent: intent id (§5.2), the target behind it, and its actions in order -- stop moves, then orders (client order id, symbol, side, lots, ticket closed, stop) -- each with its status (unsent, sent, filled, rejected, cancelled with reason); later the broker's order, deal and position ids | re-plan on restart; a re-plan can split differently and reuse `:1` for a different order |
+| **The target last applied** per symbol, and **the weight and stop that sized it** | leave a stop-out unable to consume its target; re-size an identical target |
+| **The stop in force** per symbol, quantity targets included | make a restated target look like a stop change, or wrongly refuse "removing a stop" |
+| **Consumed targets**: each (direction, stop) pair and why (stop-out or rejected entry) | re-enter a consumed target; write the wrong note |
+| **Rejected stop moves** since the last applied target | lose operator decision 3 across a restart |
+| **Per ticket: the risk budget and the stop-moved-after-entry flag**; ticket -> intent links | misreport the overrun and its flag; leave a position unexplained (§5.3 step 4 halts) |
+| **The venue event cursor** (backtest: an exact event number; live: `last_reconciled_ts` with overlap, deduplicated by deal ticket, A.4) and the **deal ledger** | process a fill or stop-out twice, or skip it |
+| **The engine watermark**: the last (symbol, close time) fully decided | resume from the wrong bar |
+| **Every state change that sends no order**: clearing a consumed target (a flat target included), tightening, holding, notes and rejections seen | leave the restored state different from the uninterrupted one |
 
-**Not persisted**, because the broker returns them: positions, open prices, accrued swap, marks. **The close order** is derived, not stored: oldest first by the tickets' open times, the ticket number breaking ties. Risk state is §6.3 and §6.5.5 (phase 4).
+**Each venue event, all its effects and the new cursor are ONE record**, so none can be saved without the others.
+
+**Not persisted**, because the venue returns them: positions, open prices, stops on positions, accrued swap, marks, balance; each ticket's entry commission (rebuilt from the deal ledger). **Rebuilt by warm-up**, not saved: features, each symbol's deciding bar, the strategy's inputs (§2.4). **The close order** is derived: oldest first by open time, the ticket number breaking ties. Risk state is §6.3 and §6.5.5 (phase 4).
+
+**The store** (`persistence/state_store.py`, in `src/`). Two types behind one interface: a **file store** (append-only JSONL, each record flushed and synced to disk before anything that depends on it happens) and a **memory store** (no disk, for large batches of backtests; never used where a restart is tested). The file's first line is a header: format name, **format version** (1), run id and the run manifest's hash. Every later line: sequence number, event type, payload, and a SHA-256 of its own content. Decimals are written as text and read back as `Decimal`, floats refused; datetimes ISO UTC, naive ones refused. The path is always given, never defaulted, and never inside the repository: runs use `C:\trading\runtime\<run id>\`, tests temporary folders. A new run refuses an existing store.
+
+**A damaged store halts loudly and never starts from empty**: missing on resume, no header, an unknown version, a different manifest (commit or config), a line that does not parse, a checksum mismatch or a sequence gap -- naming the file, the line and the reason. **A partial last line also halts**, with a message saying it was an unfinished write rather than a corrupted record. Recovery is manual and logged; nothing repairs a store by itself.
+
+*For phase 7 (recorded 2026-12-22):* a changed commit or config halts a resume, so resuming with open positions after a code fix needs a defined procedure (an explicit, logged migration step that re-reads the store under the new code, reconciles against the venue and records the decision), and a written manual recovery procedure for a damaged store.
 
 ---
 

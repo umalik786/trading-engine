@@ -420,7 +420,14 @@ operator's note on reloading saved intents rather than re-planning stands). Not 
 
 **Plan approved 2026-12-22 with changes; split into three stages, each reviewed:**
 **PC.4a** spec v3.14, the id fix, the SimVenue split -> **PC.4b** the store -> **PC.4c** the
-restart. **Status: PC.4a in progress; PC.4b and PC.4c not started.**
+restart. **Status: PC.4a built 2026-12-22, code NOT committed, awaiting operator review;
+PC.4b and PC.4c not started.** PC.4a: docs committed (1bca465). Id fix, test first: the new
+`tests/golden/test_intent_ids.py` (two instruments closing at the same instant, two
+decisions for gold, both modes) failed 4/4 before the fix -- one fill, identical ids --
+and passes after; ids are now `<strategy>:<processed symbol>@<close>:<target symbol>:<index>`.
+SimVenue split: rollovers, fills, stops and marking moved into `SimVenue.tick` in
+tests/golden/harness.py, the engine applying its effects afterwards in the venue's order.
+864 passed, 0 failed, 0 skipped; no test's expected value changed.
 
 Design decisions (spec v3.14, §5.2-§5.4):
 1. **On restart, replay venue events BEFORE sending any saved order.** Then check each

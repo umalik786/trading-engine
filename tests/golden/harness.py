@@ -25,6 +25,12 @@ fill path is settled, this should be deleted rather than extended.
 
 WHAT ONE BAR DOES, in order
 ---------------------------
+Since PC.4a, steps 1, 2 (the fills), 2b (the stops), 3 and the mark (5) are
+the VENUE's: `SimVenue.tick` does them by itself, reading nothing of the
+engine's, and the engine then applies what happened -- consuming targets,
+recording the overrun -- in the venue's order. The order of effects is
+unchanged; only who performs them moved.
+
   1. charge rollovers in (previous bar's close, this bar's open], against
      the position as it stood BEFORE this bar's fills
   2. fill any order queued by the previous bar's decision, at this bar's open;
@@ -103,6 +109,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from engine.brokers.base import Rejection
 from engine.brokers.sim import SimBroker
 from engine.core.instruments import InstrumentSpec
 from engine.core.portfolio import ExitPrices, Portfolio, PortfolioView, Position
@@ -257,6 +264,7 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
         position_mode=position_mode,
     )
     broker = SimBroker(cost_model=costs, portfolio=portfolio, position_mode=position_mode)
+    venue = SimVenue(costs, portfolio, broker)
     book = PositionBook(portfolio, position_mode)
     features = TechnicalFeatureSet([])
     sizing = sizer or FixedQuantitySizer()
@@ -264,7 +272,6 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     orders: list[Order] = []
     fills: list[Fill] = []
 
-    last_close: dict[str, datetime] = {}
     accounts = _StopAccounts(contract_sizes)
     applied: dict[str, TargetPosition] = {}  # symbol -> the target last applied
     order_target: dict[str, TargetPosition] = {}  # client_order_id -> its target
@@ -273,41 +280,24 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     latest_bar: dict[str, Bar] = {}
     waits: list[SizingNote] = []  # the loop's own notes (waits, stops, consumption)
     for bar_index, bar in enumerate(bars):
-        # 1. rollovers up to this bar's open, on the pre-fill position.
-        previous_close = last_close.get(bar.symbol)
-        if previous_close is not None:
-            _accrue_financing(portfolio, costs, bar.symbol, previous_close, bar.ts_open)
-        # 2. fills at this bar's open; rejected entries consume their target.
-        held_before = {p.ticket: p.quantity for p in portfolio.tickets(bar.symbol)}
-        seen_rejections = len(broker.rejections())
-        new_fills = broker.fill_pending(bar)
-        for rejection in broker.rejections()[seen_rejections:]:
+        # Steps 1-3 and the mark are the VENUE's (PC.4a): it ticks on its own,
+        # and the engine then applies what happened, in the venue's order.
+        tick = venue.tick(bar)
+        # 2. rejected entries consume their target; fills feed the accounts.
+        for rejection in tick.rejections:
             if rejection.kind == "entry_stop_reached" and rejection.client_order_id:
                 book.consume(order_target[rejection.client_order_id], by="rejected_entry")
-        accounts.record_fills(new_fills, held_before)
-        fills.extend(new_fills)
-        # 2b. the venue executes this symbol's stops.
-        before_stops = {p.ticket: p for p in portfolio.tickets(bar.symbol)}
-        stop_fills = broker.execute_stops(bar)
-        if stop_fills:
-            _refuse_a_rollover_inside(bar, costs, [before_stops[f.ticket] for f in stop_fills])
-            accounts.record_stops(stop_fills, before_stops)
+        accounts.record_fills(tick.fills, dict(tick.held_before))
+        fills.extend(tick.fills)
+        # 2b. stop-outs: their overrun, and the target they consume.
+        if tick.stop_fills:
+            accounts.record_stops(tick.stop_fills, tick.before_stops)
             if bar.symbol in applied:
                 book.consume(applied[bar.symbol], by="stop_out")
-            fills.extend(stop_fills)
-        # 3. rollovers inside this bar, on the position after fills and stops.
-        _accrue_financing(portfolio, costs, bar.symbol, bar.ts_open, bar.ts_close)
-        last_close[bar.symbol] = bar.ts_close
+            fills.extend(tick.stop_fills)
         latest_bar[bar.symbol] = bar
         features.update(bar)
         snapshot = features.snapshot()
-        portfolio.mark(
-            bar.symbol,
-            ExitPrices(
-                long_exit=costs.executable_price("sell", bar, bar.close),
-                short_exit=costs.executable_price("buy", bar, bar.close),
-            ),
-        )
         if bar_index < strategy.warmup_bars:
             continue
         targets = strategy.on_bar(bar, snapshot, portfolio)
@@ -451,6 +441,81 @@ def _committed(portfolio: PortfolioView, pending_orders: Sequence[Order], symbol
     return portfolio.position_quantity(symbol) + _net_pending_quantity(pending_orders, symbol)
 
 
+@dataclass(frozen=True)
+class VenueTick:
+    """What the simulated venue did on one bar, in its order (PC.4a): the
+    engine applies it afterwards. `held_before` and `before_stops` are the
+    bar's symbol's tickets just before the fills and just before the stops,
+    which the overrun accounts need."""
+
+    bar: Bar
+    held_before: Mapping[str, Decimal]
+    fills: tuple[Fill, ...]
+    rejections: tuple[Rejection, ...]
+    before_stops: Mapping[str, Position]
+    stop_fills: tuple[Fill, ...]
+
+
+class SimVenue:
+    """The simulated venue's side of the loop (PC.4a, spec v3.14): everything
+    a real venue does by itself as time passes, which therefore survives the
+    engine dying (PC.4c). It owns the broker, the ledger and the cost model,
+    and on each bar of a symbol, in order:
+
+      1. charges rollovers in (previous close, this open], on the position as
+         it stood BEFORE this bar's fills
+      2. fills the orders queued for this symbol at this bar's open; an entry
+         whose stop is already reached is rejected (decision B)
+      2b. executes every stop of THIS symbol the bar reaches; a rollover
+         strictly inside a bar in which a stop fired is refused (case 6)
+      3. charges rollovers in (this open, this close], on the position AFTER
+         the fills and stops -- a position stopped inside the bar is not
+         charged the rollover at its close
+      4. marks the symbol at this close, each direction at the price it could
+         exit at
+
+    It reads nothing of the engine's. Stays in tests/ until the orchestrator
+    is designed, like the rest of this harness.
+    """
+
+    def __init__(self, costs: CostModel, portfolio: Portfolio, broker: SimBroker) -> None:
+        self._costs = costs
+        self._portfolio = portfolio
+        self._broker = broker
+        self._last_close: dict[str, datetime] = {}
+
+    def tick(self, bar: Bar) -> VenueTick:
+        portfolio, costs, broker = self._portfolio, self._costs, self._broker
+        previous_close = self._last_close.get(bar.symbol)
+        if previous_close is not None:
+            _accrue_financing(portfolio, costs, bar.symbol, previous_close, bar.ts_open)
+        held_before = {p.ticket: p.quantity for p in portfolio.tickets(bar.symbol)}
+        seen = len(broker.rejections())
+        fills = broker.fill_pending(bar)
+        rejections = broker.rejections()[seen:]
+        before_stops = {p.ticket: p for p in portfolio.tickets(bar.symbol)}
+        stop_fills = broker.execute_stops(bar)
+        if stop_fills:
+            _refuse_a_rollover_inside(bar, costs, [before_stops[f.ticket] for f in stop_fills])
+        _accrue_financing(portfolio, costs, bar.symbol, bar.ts_open, bar.ts_close)
+        self._last_close[bar.symbol] = bar.ts_close
+        portfolio.mark(
+            bar.symbol,
+            ExitPrices(
+                long_exit=costs.executable_price("sell", bar, bar.close),
+                short_exit=costs.executable_price("buy", bar, bar.close),
+            ),
+        )
+        return VenueTick(
+            bar=bar,
+            held_before=held_before,
+            fills=tuple(fills),
+            rejections=tuple(rejections),
+            before_stops=before_stops,
+            stop_fills=tuple(stop_fills),
+        )
+
+
 def _move_stops(broker: SimBroker, portfolio: Portfolio, symbol: str, stop: Decimal) -> bool:
     """Move every open ticket of `symbol` to `stop` (decision 5). False if
     the venue rejected the move (case 4): the old stop stays in force."""
@@ -582,12 +647,15 @@ def _accrue_financing(
 
 
 def _client_order_id(strategy_name: str, symbol: str, bar: Bar, intent_index: int) -> str:
-    """Compose the deterministic order id required by §5.2.
+    """Compose the deterministic intent id required by §5.2.
 
-    Derived from strategy name, symbol, the deciding bar's close and the
-    index of the intent within that bar, so an identical run produces
-    identical ids and a retry after a crash carries the id the broker
-    already knows.
+    Derived from strategy name, the PROCESSED bar's symbol and close time,
+    the target's symbol, and the index of the intent within that bar, so an
+    identical run produces identical ids and a retry after a crash carries
+    the id the broker already knows. The processed bar's symbol is there
+    since v3.14 (PC.4a): without it, two bars closing at the same instant
+    gave two different decisions for one symbol the same id, and the venue
+    dropped the second as a duplicate.
 
     It is composed as text rather than run through Python's `hash()`,
     which §5.2 names literally: `hash()` on strings is salted per process
@@ -595,7 +663,7 @@ def _client_order_id(strategy_name: str, symbol: str, bar: Bar, intent_index: in
     determinism -- the property that makes a result reproducible at all --
     would be lost.
     """
-    return f"{strategy_name}:{symbol}:{bar.ts_close.isoformat()}:{intent_index}"
+    return f"{strategy_name}:{bar.symbol}@{bar.ts_close.isoformat()}:{symbol}:{intent_index}"
 
 
 def _net_pending_quantity(orders: Sequence[Order], symbol: str) -> Decimal:

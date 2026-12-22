@@ -449,9 +449,12 @@ class VenueTick:
     which the overrun accounts need."""
 
     bar: Bar
+    # TEMPORARY (operator, 2026-12-22): a real venue gives no such snapshot. In
+    # PC.4c the engine works it out from the numbered venue events and its store.
     held_before: Mapping[str, Decimal]
     fills: tuple[Fill, ...]
     rejections: tuple[Rejection, ...]
+    # TEMPORARY, as `held_before`: to be worked out by the engine in PC.4c.
     before_stops: Mapping[str, Position]
     stop_fills: tuple[Fill, ...]
 

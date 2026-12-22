@@ -460,6 +460,12 @@ recovery; rollovers and marking move into SimVenue; one store per run, the heade
 the manifest hash. The store goes in `src/` (`persistence/state_store.py`); the split
 harness stays in `tests/` until the orchestrator is designed.
 
+**For PC.4c (operator, 2026-12-22; spec §5.3 v3.14):** a bar the engine died in the middle
+of is finished on restart only if no newer bar, of any symbol, has closed since; otherwise
+it is skipped and recorded; saved intents from it still follow the saved-order rules.
+`VenueTick.held_before` and `VenueTick.before_stops` are snapshots a real venue does not
+give: in PC.4c the engine works them out from the numbered venue events and its own store;
+marked TEMPORARY in the code.
 **PC.4c, for later:** kill the run at EVERY bar and EVERY death point of the scenario, not
 a sample, both modes; one test where a separate process is really killed. Breaks to hold
 (predictions before any run): R1 restart re-plans saved intents; R2 store not reloaded;

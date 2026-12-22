@@ -606,6 +606,9 @@ This routine is absent from the reference framework and is the most likely cause
 2. **Then check each saved order not yet sent.** Saved orders are NEVER re-planned (operator, 2026-11-25). A **close** with nothing left to close is cancelled and recorded with the reason; a saved close must never open a position, under either mode. An **opening** order is cancelled and recorded if a newer bar for its symbol has closed since its decision (operator decision, 2026-12-22); its target then counts as not fully applied, so a restated target is sized again rather than held.
 3. **Stop moves** are intent actions too: an attempt saved but showing at the venue neither the new stop nor a rejection was never sent, and is sent; a move that reached only some tickets is completed on the rest.
 4. Only then are the remaining saved orders sent, and the engine resumes deciding from the bar after its watermark. Bars that closed while it was down are not re-decided.
+5. **A bar the engine died in the middle of** is finished on restart only if no newer bar, of any symbol, has closed since; otherwise it is skipped and the skip recorded. Saved intents from it still follow the saved-order rules above (operator, 2026-12-22).
+
+*Backtest note (PC.4a):* the simulated venue's tick currently hands the engine two snapshots a real venue does not give -- the bar's tickets just before the fills and just before the stops. In PC.4c the engine must work these out from the numbered venue events and its own store; the snapshots are temporary.
 
 ### 5.4 Persisted engine state
 

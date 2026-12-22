@@ -27,18 +27,29 @@ WHAT ONE BAR DOES, in order
 ---------------------------
   1. charge rollovers in (previous bar's close, this bar's open], against
      the position as it stood BEFORE this bar's fills
-  2. fill any order queued by the previous bar's decision, at this bar's open
+  2. fill any order queued by the previous bar's decision, at this bar's open;
+     an entry whose stop is already reached is rejected by the venue
+     (decision B) and its target consumed ("entry_rejected")
+  2b. the venue executes every stop of THIS symbol that this bar reaches
+     (PC.3), each stopped ticket recorded with its overrun; the target that
+     sized the position is consumed ("stopped_out"). A rollover strictly
+     inside a bar in which a stop fired is refused (case 6)
   3. charge rollovers in (this bar's open, this bar's close], against the
-     position as it stands AFTER those fills
+     position as it stands AFTER those fills and stops -- a position stopped
+     inside the bar is not charged the rollover at its close
   4. update the feature pipeline with this bar
   5. mark the portfolio to this bar's close, asking the cost model what a
      long and a short could each exit at
   6. ask the strategy for its target positions
-  7. ask the position book whether the target is held -- a weight target
-     identical to the one that sized the position, while lots are held or
-     ordered (PC.2) -- and if not, pass it through the sizer, with the
-     deciding bar, the committed quantity (held plus ordered) and the
-     instrument spec
+  7. ask the position book what the target needs (`PositionBook.assess`,
+     PC.3): nothing (held, or consumed: a note), a stop move (decision 5,
+     decision A), or sizing. A stop move is made at the decision, on every
+     open ticket; if the venue rejects it, NOTHING is ordered from that
+     target this bar ("stop_rejected"; retried when restated). Otherwise,
+     for a stop target, the cost model gives the loss per lot at the stop
+     (None: already reached at the close -> "stop_beyond_entry", not
+     consumed), and the sizer sizes it; a widened or added stop only ever
+     reduces
   8. ask the position book (PC.1, spec §2.10) for the orders that move
      held-plus-pending lots to the sized target, under the run's position
      mode, and queue them for the next bar. Netting: one order for the
@@ -53,12 +64,9 @@ target for a symbol with no bar yet waits (no order, a `no_bar_yet` note);
 a symbol targeted but never given a bar in the whole run raises
 `NoBarForTargetError` at the end.
 
-STOPS ARE NOT EXECUTED (phase 3c.3, decision D). After step 2, if a held
-position's stop -- the stop_price of the target that sized it -- lies
-within this bar's range, the run stops with `StopNotExecutedError` rather
-than carrying on as if the stop were not there. A long's stop is checked
-against the bar's low as a sell could exit it; a short's against its high
-as a buy could exit it, i.e. at the ask.
+STOPS ARE EXECUTED BY THE VENUE (PC.3, replacing 3c.3 decision D's guard).
+The stop rides on the opening order, lives on the position at SimBroker,
+and is executed there (step 2b). The loop never watches prices itself.
 
 Step 2 happening before step 6 is the entire point of the fill rule: a
 decision made at bar N's close cannot be acted on until bar N+1 exists.
@@ -91,20 +99,20 @@ from __future__ import annotations
 import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from engine.brokers.sim import SimBroker
 from engine.core.instruments import InstrumentSpec
-from engine.core.portfolio import ExitPrices, Portfolio, PortfolioView
+from engine.core.portfolio import ExitPrices, Portfolio, PortfolioView, Position
 from engine.core.positions import PositionBook
-from engine.core.types import Bar, Fill, Order, PositionMode
+from engine.core.types import Bar, Fill, Order, PositionMode, TargetPosition
 from engine.costs.base import CostModel
 from engine.costs.zero import ZeroCostModel
 from engine.features.technical import TechnicalFeatureSet
 from engine.sizing.base import Sizer, SizingContext
-from engine.sizing.equity import SizingNote
+from engine.sizing.equity import NoteKind, SizingNote
 from engine.sizing.fixed import FixedQuantitySizer
 from engine.strategies.base import Strategy
 
@@ -115,11 +123,28 @@ FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 CSV_COLUMNS = ("ts_open", "ts_close", "open", "high", "low", "close", "volume", "spread")
 
 
-class StopNotExecutedError(RuntimeError):
-    """A price reached the stop of a held position, and stop execution is
-    not built yet (phase 3c.3, decision D). Raised rather than ignored: a
-    backtest that runs straight through its stops reports losses no real
-    account with those stops could have had."""
+class RolloverInsideStoppedBarError(RuntimeError):
+    """A rollover fell strictly inside a bar in which a stop fired (PC.3,
+    case 6). The stop's time inside the bar is unknown, so whether the
+    position was held at the rollover cannot be known either; refused
+    rather than guessed. Never on M15 bars, whose edges carry the rollover."""
+
+
+@dataclass(frozen=True)
+class StopOut:
+    """One stopped ticket (PC.3). `budget` is the loss it was sized for
+    (loss per lot at sizing x its lots), None when it had no risk budget;
+    `overrun` = actual loss minus budget, swap excluded, None without a
+    budget; `stop_moved` flags a stop moved after entry."""
+
+    ticket: str
+    symbol: str
+    lots: Decimal
+    fill_price: Decimal
+    actual_loss: Decimal
+    budget: Decimal | None
+    overrun: Decimal | None
+    stop_moved: bool
 
 
 class NoBarForTargetError(RuntimeError):
@@ -154,6 +179,11 @@ class BacktestResult:
     # (closed lots, released financing, fees) plus its open position at the
     # last mark. Sums to total_pnl exactly; a symbol never filled is absent.
     pnl_by_symbol: Mapping[str, Decimal] = field(default_factory=dict)
+    # PC.3: one record per stopped ticket (overrun), what the venue rejected,
+    # and the broker's positions at the end (their stops included).
+    stop_outs: tuple = ()
+    rejections: tuple = ()
+    final_positions: tuple = ()
 
     def describe(self) -> str:
         """A plain-text account of the run, used as the message on a failed
@@ -220,7 +250,7 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 f"instrument spec's {spec.contract_size}"
             )
 
-    costs = cost_model or ZeroCostModel()
+    costs = cost_model or ZeroCostModel(contract_sizes=contract_sizes)
     portfolio = Portfolio(
         starting_balance=starting_balance,
         contract_sizes=contract_sizes,
@@ -235,20 +265,37 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     fills: list[Fill] = []
 
     last_close: dict[str, datetime] = {}
-    stops: dict[str, Decimal] = {}  # symbol -> stop of the target that sized it
+    accounts = _StopAccounts(contract_sizes)
+    applied: dict[str, TargetPosition] = {}  # symbol -> the target last applied
+    order_target: dict[str, TargetPosition] = {}  # client_order_id -> its target
     # Each symbol's latest bar: the DECIDING bar for a target in that symbol,
     # whichever symbol's bar is being processed (3c.3, operator 2026-11-23).
     latest_bar: dict[str, Bar] = {}
-    waits: list[SizingNote] = []  # targets that waited for their symbol's first bar
+    waits: list[SizingNote] = []  # the loop's own notes (waits, stops, consumption)
     for bar_index, bar in enumerate(bars):
         # 1. rollovers up to this bar's open, on the pre-fill position.
         previous_close = last_close.get(bar.symbol)
         if previous_close is not None:
             _accrue_financing(portfolio, costs, bar.symbol, previous_close, bar.ts_open)
-        # 2. fills at this bar's open.
-        fills.extend(broker.fill_pending(bar))
-        _refuse_a_reached_stop(bar, stops.get(bar.symbol), portfolio, costs)
-        # 3. rollovers inside this bar, on the post-fill position.
+        # 2. fills at this bar's open; rejected entries consume their target.
+        held_before = {p.ticket: p.quantity for p in portfolio.tickets(bar.symbol)}
+        seen_rejections = len(broker.rejections())
+        new_fills = broker.fill_pending(bar)
+        for rejection in broker.rejections()[seen_rejections:]:
+            if rejection.kind == "entry_stop_reached" and rejection.client_order_id:
+                book.consume(order_target[rejection.client_order_id], by="rejected_entry")
+        accounts.record_fills(new_fills, held_before)
+        fills.extend(new_fills)
+        # 2b. the venue executes this symbol's stops.
+        before_stops = {p.ticket: p for p in portfolio.tickets(bar.symbol)}
+        stop_fills = broker.execute_stops(bar)
+        if stop_fills:
+            _refuse_a_rollover_inside(bar, costs, [before_stops[f.ticket] for f in stop_fills])
+            accounts.record_stops(stop_fills, before_stops)
+            if bar.symbol in applied:
+                book.consume(applied[bar.symbol], by="stop_out")
+            fills.extend(stop_fills)
+        # 3. rollovers inside this bar, on the position after fills and stops.
         _accrue_financing(portfolio, costs, bar.symbol, bar.ts_open, bar.ts_close)
         last_close[bar.symbol] = bar.ts_close
         latest_bar[bar.symbol] = bar
@@ -271,33 +318,87 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 waits.append(
                     SizingNote(bar.ts_close, target.symbol, "no_bar_yet", Decimal(0), Decimal(0))
                 )
-                stops.pop(target.symbol, None)
                 continue
-            committed = _committed(portfolio, broker.pending_orders(), target.symbol)
-            if book.holds(target, committed):
-                continue  # identical to the target that sized it (PC.2, decision 2)
+            symbol = target.symbol
+
+            def note(kind: NoteKind, symbol: str = symbol, ts: datetime = bar.ts_close) -> None:
+                waits.append(SizingNote(ts, symbol, kind, Decimal(0), Decimal(0)))
+
+            pending = broker.pending_orders()
+            committed = _committed(portfolio, pending, symbol)
+            opening_pending = book.opening_pending(symbol, pending)
+            kind = book.assess(target, committed, opening_pending=opening_pending)
+            if kind == "consumed":
+                by = book.consumed_by(symbol)
+                note("entry_rejected" if by == "rejected_entry" else "stopped_out")
+                continue
+            if kind == "held":
+                continue
+            direction = 1 if (target.weight or target.quantity or 0) > 0 else -1
+            same_side = committed != 0 and (committed > 0) == (direction > 0)
+            moves = (
+                same_side
+                and target.stop_price is not None
+                and target.stop_price != book.stop_in_force(symbol)
+            )
+            if moves:
+                # Decision 5: every open ticket's stop, at the decision.
+                if not _move_stops(broker, portfolio, symbol, target.stop_price):
+                    note("stop_rejected")  # nothing ordered from this target
+                    book.record_rejected_stop(target)  # decision 3
+                    continue
+                accounts.stops_moved(portfolio.tickets(symbol))
+            if kind == "tighten":
+                book.record_sizing(target)
+                applied[symbol] = target
+                continue
+            loss = None
+            if target.stop_price is not None:
+                loss = costs.loss_per_lot_at_stop(
+                    "long" if direction > 0 else "short", latest_bar[symbol], target.stop_price
+                )
+                if loss is None:
+                    note("stop_beyond_entry")  # sized to zero, NOT consumed
+                    if committed != 0 and not same_side:
+                        # Fix 1: a flip into a stop already reached closes
+                        # what is held and opens nothing.
+                        for order in book.plan(
+                            symbol,
+                            Decimal(0),
+                            pending_orders=pending,
+                            intent_id=_client_order_id(strategy_name, symbol, bar, intent_index),
+                        ):
+                            broker.submit(order)
+                            orders.append(order)
+                            order_target[order.client_order_id] = target
+                    continue
             context = SizingContext(
-                bar=latest_bar[target.symbol],
+                bar=latest_bar[symbol],
                 committed=committed,
-                spec=specs.get(target.symbol),
+                spec=specs.get(symbol),
+                loss_per_lot_at_stop=loss,
             )
             sized = sizing.size(target, portfolio, snapshot, context)
+            if kind == "reduce_only" and abs(sized) > abs(committed):
+                sized = committed  # a widened or added stop never increases
             book.record_sizing(target)
-            if target.stop_price is not None and sized != 0:
-                stops[target.symbol] = target.stop_price
-            else:
-                stops.pop(target.symbol, None)
+            applied[symbol] = target
+            # Only a risk-sized target (a weight with a stop) has a budget.
+            budget = loss if target.weight is not None else None
             # The sized quantity, not the target's own, is what the engine aims
             # for: the sizer alone decides how big a position is. Pending
             # orders count as held (see `_committed`).
             for order in book.plan(
-                target.symbol,
+                symbol,
                 sized,
-                pending_orders=broker.pending_orders(),
-                intent_id=_client_order_id(strategy_name, target.symbol, bar, intent_index),
+                pending_orders=pending,
+                intent_id=_client_order_id(strategy_name, symbol, bar, intent_index),
+                stop_loss=target.stop_price,
             ):
                 broker.submit(order)
                 orders.append(order)
+                order_target[order.client_order_id] = target
+                accounts.budget_for(order.client_order_id, budget)
 
     never_seen = sorted({note.symbol for note in waits} - set(latest_bar))
     if never_seen:
@@ -329,6 +430,9 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
             symbol: portfolio.realised_pnl_for(symbol) + portfolio.unrealised_pnl_for(symbol)
             for symbol in dict.fromkeys(fill.symbol for fill in fills)
         },
+        stop_outs=tuple(accounts.stop_outs),
+        rejections=tuple(broker.rejections()),
+        final_positions=tuple(broker.positions()),
     )
 
 
@@ -347,24 +451,111 @@ def _committed(portfolio: PortfolioView, pending_orders: Sequence[Order], symbol
     return portfolio.position_quantity(symbol) + _net_pending_quantity(pending_orders, symbol)
 
 
-def _refuse_a_reached_stop(
-    bar: Bar, stop: Decimal | None, portfolio: PortfolioView, costs: CostModel
-) -> None:
-    """Stop the run if this bar reached the stop of a held position."""
-    held = portfolio.position_quantity(bar.symbol)
-    if stop is None or held == 0:
-        return
-    if held > 0:
-        reached = costs.executable_price("sell", bar, bar.low) <= stop
-    else:
-        reached = costs.executable_price("buy", bar, bar.high) >= stop
-    if reached:
-        raise StopNotExecutedError(
-            f"{bar.symbol} reached the stop {stop} of the position held ({held} lots) in "
-            f"the bar opening {bar.ts_open.isoformat()}, and stop execution is not built "
-            "yet (phase 3c.3, decision D). Running on would report a result no account "
-            "with this stop could have had."
-        )
+def _move_stops(broker: SimBroker, portfolio: Portfolio, symbol: str, stop: Decimal) -> bool:
+    """Move every open ticket of `symbol` to `stop` (decision 5). False if
+    the venue rejected the move (case 4): the old stop stays in force."""
+    seen = len(broker.rejections())
+    for position in portfolio.tickets(symbol):
+        broker.modify_stop(position.ticket, stop)
+        if len(broker.rejections()) > seen:
+            return False
+    return True
+
+
+def _refuse_a_rollover_inside(bar: Bar, costs: CostModel, stopped: Sequence[Position]) -> None:
+    """Case 6: a rollover strictly inside a bar in which a stop fired. The
+    window (open, close - 1 microsecond] holds every instant strictly after
+    the open and before the close; a charge there means a rollover the stop
+    cannot be ordered against. One at the close itself is excluded -- that
+    one is decided: the position is gone by then."""
+    inside_end = bar.ts_close - timedelta(microseconds=1)
+    for position in stopped:
+        if costs.financing(position, bar.ts_open, inside_end) != 0:
+            raise RolloverInsideStoppedBarError(
+                f"{bar.symbol}: a stop fired in the bar opening {bar.ts_open.isoformat()} "
+                "and a rollover falls strictly inside that bar; the stop's time inside "
+                "the bar is unknown, so the two cannot be ordered (case 6)"
+            )
+
+
+class _StopAccounts:
+    """Per-ticket bookkeeping for the overrun (PC.3, addition 5): the loss
+    each ticket was sized for, its entry commission, and whether its stop
+    was moved after entry. Reporting only -- nothing here trades.
+
+    The budget of a ticket is the loss per lot at its sizing times its
+    lots, None if any part of it was opened without a risk budget (a
+    quantity target, or no stop). A reduction scales the budget and the
+    entry commission by the lots left (one bounded division, reporting
+    only). The actual loss at a stop is the price loss plus the entry and
+    exit commissions; swap is NOT in it (case 7)."""
+
+    def __init__(self, contract_sizes: Mapping[str, Decimal]) -> None:
+        self._sizes = dict(contract_sizes)
+        self._order_budget: dict[str, Decimal | None] = {}
+        self._budget: dict[str, Decimal | None] = {}
+        self._entry_fees: dict[str, Decimal] = {}
+        self._moved: set[str] = set()
+        self.stop_outs: list[StopOut] = []
+
+    def budget_for(self, client_order_id: str, per_lot: Decimal | None) -> None:
+        self._order_budget[client_order_id] = per_lot
+
+    def stops_moved(self, positions: Sequence[Position]) -> None:
+        self._moved.update(p.ticket for p in positions)
+
+    def record_fills(self, fills: Sequence[Fill], held: dict[str, Decimal]) -> None:
+        for fill in fills:
+            before = held.get(fill.ticket, Decimal(0))
+            opposite = before != 0 and (before > 0) != (fill.quantity > 0)
+            closing = min(abs(fill.quantity), abs(before)) if opposite else Decimal(0)
+            opening = abs(fill.quantity) - closing
+            if closing:
+                self._reduce(fill.ticket, abs(before), closing)
+            if opening:
+                per_lot = self._order_budget.get(fill.client_order_id)
+                part = per_lot * opening if per_lot is not None else None
+                had = self._budget.get(fill.ticket, Decimal(0))
+                self._budget[fill.ticket] = None if had is None or part is None else had + part
+                self._entry_fees[fill.ticket] = self._entry_fees.get(
+                    fill.ticket, Decimal(0)
+                ) + fill.fees * opening / abs(fill.quantity)
+            held[fill.ticket] = before + fill.quantity
+
+    def record_stops(self, fills: Sequence[Fill], before: Mapping[str, Position]) -> None:
+        for fill in fills:
+            position = before[fill.ticket]
+            price_pnl = (position.quantity * fill.price - position.cost) * self._sizes[fill.symbol]
+            actual = -price_pnl + self._entry_fees.get(fill.ticket, Decimal(0)) + fill.fees
+            budget = self._budget.get(fill.ticket)
+            self.stop_outs.append(
+                StopOut(
+                    ticket=fill.ticket,
+                    symbol=fill.symbol,
+                    lots=abs(position.quantity),
+                    fill_price=fill.price,
+                    actual_loss=actual,
+                    budget=budget,
+                    overrun=actual - budget if budget is not None else None,
+                    stop_moved=fill.ticket in self._moved,
+                )
+            )
+            self._forget(fill.ticket)
+
+    def _reduce(self, ticket: str, lots_before: Decimal, closing: Decimal) -> None:
+        left = lots_before - closing
+        if left == 0:
+            self._forget(ticket)
+            return
+        budget = self._budget.get(ticket)
+        if budget is not None:
+            self._budget[ticket] = budget * left / lots_before
+        self._entry_fees[ticket] = self._entry_fees.get(ticket, Decimal(0)) * left / lots_before
+
+    def _forget(self, ticket: str) -> None:
+        self._budget.pop(ticket, None)
+        self._entry_fees.pop(ticket, None)
+        self._moved.discard(ticket)
 
 
 def _accrue_financing(

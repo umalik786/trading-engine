@@ -10,7 +10,10 @@ marked at that close -- balance plus open P&L at quoted prices, the figure
 the firm uses.
 
     weight w, no stop:  |w| x equity / (contract size x close)
-    a stop:             risk fraction x equity / (contract size x |close - stop|)
+    a stop:             risk fraction x equity / loss per lot at the stop
+                        (PC.3, decision 6: the cost model's money loss per lot,
+                        spread, slippage and both commissions included; until
+                        PC.3 it was contract size x |close - stop|)
     quantity q:         |q|
 
 For a stop, the weight gives only the DIRECTION and must be exactly +1 or -1;
@@ -42,13 +45,13 @@ position, which a sizer does not know: an identical target is held, a
 changed one is re-sized. This sizer answers "how big" from scratch whenever
 it is asked.
 
-KNOWN UNDERSTATEMENT
---------------------
-The risk distance is the raw price distance. A real stop-out also pays
-spread, slippage and commission, so the loss at the stop exceeds the risk
-budget by those. To be revisited when stops are executed, because the cost
-depends on how a stop fills. (Stops are not executed yet; the backtest loop
-stops the run if a price reaches one.)
+THE LOSS AT THE STOP (PC.3, decision 6)
+---------------------------------------
+Until PC.3 the risk distance was the raw price distance, which understated
+the loss at a stop by the spread, slippage and both commissions. The engine
+now asks the cost model for the whole loss per lot on the deciding bar
+(`SizingContext.loss_per_lot_at_stop`). A gap through the stop cannot be
+bounded; each stopped ticket's overrun is reported instead.
 
 WHAT THE SIZER CHANGED IS RECORDED
 ----------------------------------
@@ -104,7 +107,21 @@ def load_sizing_config(path: Path) -> SizingConfig:
 # "no_bar_yet" is written by the bar loop, not the sizer: a target for a
 # symbol whose first bar has not arrived waits, because there is no close to
 # size it from (operator, 2026-11-23).
-NoteKind = Literal["capped_at_maximum", "below_minimum", "equity_not_positive", "no_bar_yet"]
+# PC.3, written by the bar loop: "stopped_out" (an identical target after a
+# real stop-out: consumed), "entry_rejected" (an identical target after a
+# decision-B rejection: consumed), "stop_beyond_entry" (the stop is already
+# reached at the deciding close: sized to zero, NOT consumed), "stop_rejected"
+# (a stop move the venue refused: nothing ordered, retried next bar).
+NoteKind = Literal[
+    "capped_at_maximum",
+    "below_minimum",
+    "equity_not_positive",
+    "no_bar_yet",
+    "stopped_out",
+    "entry_rejected",
+    "stop_beyond_entry",
+    "stop_rejected",
+]
 
 
 @dataclass(frozen=True)
@@ -179,8 +196,13 @@ class EquitySizer:
             if stop is None:
                 raw = abs(Fraction(target.weight)) * Fraction(equity) / (size * Fraction(close))
             else:
-                distance = abs(Fraction(close) - Fraction(stop))
-                raw = Fraction(self._config.risk_fraction) * Fraction(equity) / (size * distance)
+                loss = context.loss_per_lot_at_stop
+                if loss is None or loss <= 0:
+                    raise ValueError(
+                        f"{target.symbol}: a stop target needs the loss per lot at the stop "
+                        "(spec §2.5, PC.3), costs included; the engine gave none"
+                    )
+                raw = Fraction(self._config.risk_fraction) * Fraction(equity) / Fraction(loss)
 
         return self._round_and_limit(raw, direction, spec, context, target)
 

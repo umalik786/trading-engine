@@ -17,6 +17,7 @@ not exist.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
@@ -24,9 +25,42 @@ from typing import Literal
 from engine.core.portfolio import Position
 from engine.core.types import Bar, Order
 from engine.costs.base import BookSnapshot
+from engine.costs.stop_rules import reached_at, stop_base
 
 
 class ZeroCostModel:
+    def __init__(self, contract_sizes: Mapping[str, Decimal] | None = None) -> None:
+        """`contract_sizes` (PC.3) is needed only by `loss_per_lot_at_stop`:
+        a loss per lot is money, and money needs the contract size. Without
+        them this model refuses that one question rather than guess."""
+        self._contract_sizes = dict(contract_sizes or {})
+
+    def stop_fill_price(
+        self, held: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """The same trigger and gap rule as every cost model (spec §2.8),
+        through `self.executable_price`, so a subclass that adds a spread is
+        honoured; no slippage, no grid."""
+        return stop_base(self, held, bar, stop)
+
+    def loss_per_lot_at_stop(
+        self, direction: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """|entry at the close - stop| x contract size, the entry at the
+        executable price; no commission. None if the stop is already
+        reached at the close."""
+        if reached_at(self, direction, bar, bar.close, stop):
+            return None
+        try:
+            size = self._contract_sizes[bar.symbol]
+        except KeyError:
+            raise KeyError(
+                f"ZeroCostModel has no contract size for {bar.symbol!r}: a loss per lot "
+                "is money, so construct it with contract_sizes"
+            ) from None
+        entry = self.executable_price("buy" if direction == "long" else "sell", bar, bar.close)
+        return abs(entry - stop) * size
+
     def executable_price(
         self,
         side: Literal["buy", "sell"],  # noqa: ARG002 -- no spread means no side to be on

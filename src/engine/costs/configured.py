@@ -59,6 +59,7 @@ from engine.costs.base import BookSnapshot
 from engine.costs.correction_table import SpreadCorrectionTable
 from engine.costs.profile import CostProfile, InstrumentCosts, ServerClockConfig, SwapRates
 from engine.costs.spread_correction import charged_points
+from engine.costs.stop_rules import reached_at, stop_base
 
 _TWO = Decimal(2)
 
@@ -70,6 +71,20 @@ def _to_grid(price: Decimal, point: Decimal, rounding: str) -> Decimal:
     hidden rounding happens before the deliberate one.
     """
     return (price / point).to_integral_value(rounding=rounding) * point
+
+
+def _one_lot(symbol: str, side: Literal["buy", "sell"]) -> Order:
+    """A one-lot market order, only for asking `fees` what one lot costs."""
+    return Order(
+        client_order_id="estimate",
+        symbol=symbol,
+        side=side,
+        quantity=Decimal(1),
+        order_type="market",
+        limit_price=None,
+        stop_price=None,
+        intent_id="estimate",
+    )
 
 
 def build_server_clock(config: ServerClockConfig | None) -> ServerClock | None:
@@ -331,6 +346,56 @@ class ConfiguredCostModel:
             return lots * value
         notional = lots * self._spec_for(order.symbol).contract_size * fill_price
         return notional * value / Decimal(100)
+
+    def stop_fill_price(
+        self, held: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """Where `bar` fills a `held` position's stop, or None (spec §2.8,
+        v3.13). Every price is an executable one (the corrected spread);
+        a long's stop is a sell, triggered and gapped on the bid side, a
+        short's a buy, on the ask. A fill at the stop itself adds no spread:
+        the stop is already a closing-side price. Slippage and the grid go
+        against the trader, as in `fill_price`."""
+        base = stop_base(self, held, bar, stop)
+        if base is None:
+            return None
+        return self._slipped(held, bar, base)
+
+    def loss_per_lot_at_stop(
+        self, direction: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """Money one lot entered at `bar`'s close loses if stopped (§2.8,
+        v3.13): the entry priced as `fill_price` would price it at the
+        close, the stop fill as `stop_fill_price` would without a gap, and
+        both commissions -- the entry opening one lot, the exit opening
+        none. None if the stop is already reached at the close (case 5)."""
+        if reached_at(self, direction, bar, bar.close, stop):
+            return None
+        entry_side: Literal["buy", "sell"] = "buy" if direction == "long" else "sell"
+        point = self._spec_for(bar.symbol).point
+        quoted = self.executable_price(entry_side, bar, bar.close)
+        if entry_side == "buy":
+            entry = _to_grid(quoted + self.slippage(bar), point, ROUND_CEILING)
+        else:
+            entry = _to_grid(quoted - self.slippage(bar), point, ROUND_FLOOR)
+        exit_price = self._slipped(direction, bar, stop)
+        size = self._spec_for(bar.symbol).contract_size
+        move = (entry - exit_price) if direction == "long" else (exit_price - entry)
+        one_lot_in = _one_lot(bar.symbol, entry_side)
+        one_lot_out = _one_lot(bar.symbol, "sell" if entry_side == "buy" else "buy")
+        return (
+            move * size
+            + self.fees(one_lot_in, entry, Decimal(1))
+            + self.fees(one_lot_out, exit_price, Decimal(0))
+        )
+
+    def _slipped(self, held: Literal["long", "short"], bar: Bar, price: Decimal) -> Decimal:
+        """A stop fill at `price` after slippage, on the grid, both against
+        the trader: a long's stop sells (down), a short's buys (up)."""
+        point = self._spec_for(bar.symbol).point
+        if held == "long":
+            return _to_grid(price - self.slippage(bar), point, ROUND_FLOOR)
+        return _to_grid(price + self.slippage(bar), point, ROUND_CEILING)
 
     def financing(
         self,

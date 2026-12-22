@@ -156,6 +156,9 @@ class Position:
     # what the venue does: MT5 adds swap to the open position, so it moves
     # equity immediately, and books it to balance only on close.
     financing_accrued: Decimal = Decimal(0)
+    # PC.3: the stop loss attached to this position at the venue, or None.
+    # Broker state: the broker executes it (§2.7); the ledger only carries it.
+    stop_loss: Decimal | None = None
 
     def __post_init__(self) -> None:
         require_decimal("quantity", self.quantity)
@@ -377,6 +380,7 @@ class Portfolio:
         # the age of the oldest lot still open. A flip resets it below,
         # because nothing of the old position survives.
         opened_at = existing.opened_at if existing is not None else fill.ts
+        kept_stop = existing.stop_loss if existing is not None else None
         new_accrued = old_accrued
 
         opening_or_adding = old_quantity == 0 or (old_quantity > 0) == (fill.quantity > 0)
@@ -409,9 +413,11 @@ class Portfolio:
             new_cost = new_quantity * fill.price if flipping else old_cost - cost_removed
             if flipping:
                 # Nothing of the old position survives, so the new leg is a
-                # new position: it starts now and has accrued nothing.
+                # new position: it starts now, has accrued nothing, and has
+                # no stop until the venue attaches one.
                 opened_at = fill.ts
                 new_accrued = Decimal(0)
+                kept_stop = None
 
         self._realise(fill.symbol, -fill.fees)
         # A provisional mark, so that an open position always has a price
@@ -433,6 +439,9 @@ class Portfolio:
                 cost=new_cost,
                 opened_at=opened_at,
                 financing_accrued=new_accrued,
+                # The one stop of a netting position survives adds and
+                # reductions; a flip starts a new position without it.
+                stop_loss=kept_stop,
             )
 
     def _apply_hedging_fill(self, fill: Fill) -> None:
@@ -515,6 +524,15 @@ class Portfolio:
         self._realise(fill.symbol, -fill.fees)
         # Provisional mark, as under netting: see apply_fill.
         self._marks[fill.symbol] = ExitPrices.unadjusted(fill.price)
+
+    def set_stop(self, ticket: str, stop_loss: Decimal | None) -> None:
+        """Attach or move the stop on one open position (PC.3). Called by the
+        simulated venue, which owns stops; raises if `ticket` is not open."""
+        require_decimal("stop_loss", stop_loss)
+        position = self._positions.get(ticket)
+        if position is None:
+            raise KeyError(f"cannot set a stop on {ticket!r}: no open position")
+        self._positions[ticket] = replace(position, stop_loss=stop_loss)
 
     def _realise(self, symbol: str, amount: Decimal) -> None:
         """Book `amount` to realised P&L, in total and against `symbol`."""

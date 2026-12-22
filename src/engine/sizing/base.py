@@ -42,6 +42,11 @@ class SizingContext:
     bar: Bar
     committed: Decimal
     spec: InstrumentSpec | None
+    # PC.3 (spec §2.5, v3.12): money lost per lot if the target's stop is hit,
+    # costs included, from `CostModel.loss_per_lot_at_stop` on the deciding
+    # bar. None for a target without a stop; a stop target arriving without
+    # it is refused.
+    loss_per_lot_at_stop: Decimal | None = None
 
 
 class Sizer(Protocol):

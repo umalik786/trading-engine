@@ -42,15 +42,24 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from decimal import Decimal
+from typing import Literal
 
 from engine.core.portfolio import PortfolioView
 from engine.core.types import Order, PositionMode, TargetPosition
+
+Assessment = Literal["held", "consumed", "tighten", "reduce_only", "size"]
+ConsumedBy = Literal["stop_out", "rejected_entry"]
 
 
 class PlanError(RuntimeError):
     """No order plan can move the book to the target without guessing. Under
     hedging: the reduction would have to close lots whose opening order has
     not filled yet, so there is no ticket to name."""
+
+
+class StopRemovalRefusedError(ValueError):
+    """A target without a stop for a position held with one (PC.3): removing
+    a stop is refused for now (operator, 2026-12-22, addition 6)."""
 
 
 class PositionBook:
@@ -66,6 +75,16 @@ class PositionBook:
         self._position_mode = position_mode
         # symbol -> (weight, stop) of the weight target that last sized it
         self._sized_by: dict[str, tuple[Decimal, Decimal | None]] = {}
+        # PC.3. symbol -> the stop of the last target applied (any kind), the
+        # stop the engine believes is in force; a REJECTED move never lands
+        # here, so restating the target retries it (case 4).
+        self._stops: dict[str, Decimal | None] = {}
+        # symbol -> ({(direction, stop), ...}, why): the consumed targets
+        # (decision 4, decision B, operator decision 3 of 2026-12-22)
+        self._consumed: dict[str, tuple[frozenset[tuple[int, Decimal | None]], ConsumedBy]] = {}
+        # symbol -> (direction, stop) of targets whose stop move was REJECTED
+        # since a target was last applied (operator decision 3)
+        self._rejected: dict[str, list[tuple[int, Decimal | None]]] = {}
 
     def holds(self, target: TargetPosition, committed: Decimal) -> bool:
         """True if `target` is held as it stands, without asking the sizer
@@ -83,12 +102,124 @@ class PositionBook:
         return self._sized_by.get(target.symbol) == (target.weight, target.stop_price)
 
     def record_sizing(self, target: TargetPosition) -> None:
-        """Remember `target` as the one that sized its symbol. Engine state
-        that a restart must not lose (§5.4): persisted in PC.4."""
+        """Remember `target` as the one applied to its symbol: its weight and
+        stop for rebalancing, its stop as the one in force. Called only once
+        the target's stop is in force -- never for a rejected stop move.
+        Engine state that a restart must not lose (§5.4): persisted in PC.4."""
         if target.weight is None:
             self._sized_by.pop(target.symbol, None)
         else:
             self._sized_by[target.symbol] = (target.weight, target.stop_price)
+        self._stops[target.symbol] = target.stop_price
+        self._rejected.pop(target.symbol, None)
+
+    def record_rejected_stop(self, target: TargetPosition) -> None:
+        """Remember a target whose stop move the venue rejected (case 4). If
+        the OLD stop is then hit, the stop-out consumes this target too
+        (operator decision 3, 2026-12-22). Forgotten once a target is applied."""
+        self._rejected.setdefault(target.symbol, []).append(_identity(target))
+
+    def opening_pending(self, symbol: str, pending_orders: Sequence[Order]) -> bool:
+        """Whether an unfilled order for `symbol` OPENS or adds (fix 2). Under
+        hedging, any order naming no ticket. Under netting, walked in order
+        from the held position: an order opens if the book is flat, it is in
+        the held direction, or it goes through zero. A pending close is not
+        an opening order."""
+        mine = [order for order in pending_orders if order.symbol == symbol]
+        if self._position_mode == "hedging":
+            return any(order.closes_ticket is None for order in mine)
+        position = self.net_quantity(symbol)
+        for order in mine:
+            signed = _signed(order)
+            if position == 0 or (signed > 0) == (position > 0) or abs(signed) > abs(position):
+                return True
+            position += signed
+        return False
+
+    def stop_in_force(self, symbol: str) -> Decimal | None:
+        """The stop of the last target applied to `symbol`, or None."""
+        return self._stops.get(symbol)
+
+    def assess(  # noqa: PLR0911 -- one return per outcome of the decision table
+        self, target: TargetPosition, committed: Decimal, *, opening_pending: bool
+    ) -> Assessment:
+        """What to do with `target` before asking the sizer (spec §2.10,
+        v3.13; phase PC.3), given the signed lots held or ordered.
+
+        "consumed": identical by direction and stop to a target a stop-out
+        or a rejected entry consumed -- order nothing; any other target
+        clears the consumption first. "size": nothing held or ordered, a
+        change of direction, a quantity target, or a weight change -- size
+        and plan the difference. "held": identical in weight and stop to the
+        one applied. Weight unchanged, stop moved (decision A): "tighten"
+        (move the stops, keep the lots) or "reduce_only" (widened, or a stop
+        added: re-size, never above what is held). Refused: a take-profit
+        (until phase 6), removing a stop, and a stop change while an opening
+        order for the symbol is unfilled.
+        """
+        if target.take_profit is not None:
+            raise ValueError(
+                f"{target.symbol}: a take-profit ({target.take_profit}) is refused until "
+                "phase 6 (decision 3)"
+            )
+        size = target.weight if target.weight is not None else target.quantity
+        assert size is not None  # TargetPosition guarantees one of the two
+        direction = _sign(size)
+        consumed = self._consumed.get(target.symbol)
+        if consumed is not None:
+            if (direction, target.stop_price) in consumed[0]:
+                return "consumed"
+            del self._consumed[target.symbol]
+        if committed == 0:
+            return "size"
+        if direction != _sign(committed):
+            if opening_pending:
+                raise PlanError(
+                    f"{target.symbol}: a change of direction while an opening order is still "
+                    "unfilled; refused under either mode (fix 2, 2026-12-22)"
+                )
+            return "size"
+        in_force = self._stops.get(target.symbol)
+        if in_force is not None and target.stop_price is None:
+            raise StopRemovalRefusedError(
+                f"{target.symbol}: the target removes the stop {in_force} from a position "
+                "held with one; removing a stop is refused for now (addition 6)"
+            )
+        stop_changed = target.stop_price != in_force
+        if stop_changed and opening_pending:
+            raise PlanError(
+                f"{target.symbol}: a stop change while an opening order is still unfilled "
+                "would leave that order's stop behind; refused (case 8)"
+            )
+        if target.weight is None:
+            return "size"
+        if self._sized_by.get(target.symbol) == (target.weight, target.stop_price):
+            return "held"
+        if not stop_changed:
+            return "size"
+        if in_force is None:
+            return "reduce_only"  # a stop added (addition 6)
+        assert target.stop_price is not None
+        tightened = target.stop_price > in_force if direction > 0 else target.stop_price < in_force
+        return "tighten" if tightened else "reduce_only"
+
+    def consume(self, target: TargetPosition, *, by: ConsumedBy) -> None:
+        """Record that a stop-out or a rejected entry consumed `target`
+        (decision 4, decision B): an identical target -- same direction and
+        stop, whatever its size (case 2) -- orders nothing until a different
+        one clears it (case 3). A stop-out also consumes every target whose
+        stop move was rejected while the old stop stayed in force (operator
+        decision 3, 2026-12-22)."""
+        pairs = {_identity(target)}
+        rejected = self._rejected.pop(target.symbol, [])
+        if by == "stop_out":
+            pairs.update(rejected)  # operator decision 3
+        self._consumed[target.symbol] = (frozenset(pairs), by)
+
+    def consumed_by(self, symbol: str) -> ConsumedBy | None:
+        """Why `symbol`'s target is consumed, or None if it is not."""
+        consumed = self._consumed.get(symbol)
+        return consumed[1] if consumed is not None else None
 
     def net_quantity(self, symbol: str) -> Decimal:
         """Signed lots held in `symbol`, under either mode: what strategies,
@@ -102,10 +233,14 @@ class PositionBook:
         *,
         pending_orders: Sequence[Order],
         intent_id: str,
+        stop_loss: Decimal | None = None,
     ) -> list[Order]:
         """The orders that move held-plus-pending lots in `symbol` to
         `target_quantity`, in the order they must be submitted (closes
-        first). Empty if already there."""
+        first). Empty if already there. `stop_loss` (PC.3) rides on every
+        order that OPENS or adds, never on a close. Under netting a flip
+        into a target with a stop is two orders, close then open (v3.13),
+        so a decision-B rejection of the open leaves the account flat."""
         pending = [order for order in pending_orders if order.symbol == symbol]
         committed = self.net_quantity(symbol) + sum(
             (_signed(order) for order in pending), Decimal(0)
@@ -113,23 +248,37 @@ class PositionBook:
         if target_quantity == committed:
             return []
         if self._position_mode == "netting":
-            legs = [(target_quantity - committed, None)]
+            flipping = (
+                committed != 0
+                and target_quantity != 0
+                and ((target_quantity > 0) != (committed > 0))
+            )
+            if flipping and stop_loss is not None:
+                legs = [(-committed, None), (target_quantity, None)]
+            else:
+                legs = [(target_quantity - committed, None)]
         else:
             legs = self._hedging_legs(symbol, target_quantity, committed, pending)
-        return [
-            Order(
-                client_order_id=f"{intent_id}:{n}",
-                symbol=symbol,
-                side="buy" if delta > 0 else "sell",
-                quantity=abs(delta),
-                order_type="market",
-                limit_price=None,
-                stop_price=None,
-                intent_id=intent_id,
-                closes_ticket=ticket,
+        orders = []
+        position = committed
+        for n, (delta, ticket) in enumerate(legs):
+            opens = ticket is None and (position == 0 or (delta > 0) == (position > 0))
+            orders.append(
+                Order(
+                    client_order_id=f"{intent_id}:{n}",
+                    symbol=symbol,
+                    side="buy" if delta > 0 else "sell",
+                    quantity=abs(delta),
+                    order_type="market",
+                    limit_price=None,
+                    stop_price=None,
+                    intent_id=intent_id,
+                    closes_ticket=ticket,
+                    stop_loss=stop_loss if opens else None,
+                )
             )
-            for n, (delta, ticket) in enumerate(legs)
-        ]
+            position += delta
+        return orders
 
     def _hedging_legs(
         self,
@@ -168,6 +317,17 @@ class PositionBook:
         if flipping:
             legs.append((target, None))  # then open the new direction
         return legs
+
+
+def _identity(target: TargetPosition) -> tuple[int, Decimal | None]:
+    """A target as consumption sees it: direction and stop (case 2)."""
+    size = target.weight if target.weight is not None else target.quantity
+    assert size is not None  # TargetPosition guarantees one of the two
+    return _sign(size), target.stop_price
+
+
+def _sign(value: Decimal) -> int:
+    return (value > 0) - (value < 0)
 
 
 def _signed(order: Order) -> Decimal:

@@ -234,3 +234,47 @@ class TestMode:
     def test_an_unknown_mode_is_refused(self) -> None:
         with pytest.raises(ValueError, match="position_mode"):
             _ledger("fifo")  # type: ignore[arg-type]
+
+
+class TestStopOnThePosition:
+    """PC.3: the stop loss is carried on the position (broker state; the
+    broker executes it). `set_stop` is how the simulated venue attaches and
+    moves it."""
+
+    def test_set_stop_attaches_to_the_named_ticket_only(self) -> None:
+        ledger = _ledger()
+        ledger.apply_fill(_fill("1", "2000.00", "1"))
+        ledger.apply_fill(_fill("1", "2000.00", "2"))
+        ledger.set_stop("2", Decimal("1990.00"))
+
+        stops = {t.ticket: t.stop_loss for t in ledger.tickets(SYMBOL)}
+        assert stops == {"1": None, "2": Decimal("1990.00")}
+
+    def test_set_stop_on_a_ticket_that_is_not_open_is_refused(self) -> None:
+        with pytest.raises(KeyError, match="no open position"):
+            _ledger().set_stop("1", Decimal("1990.00"))
+
+    def test_a_hedging_partial_close_keeps_the_tickets_stop(self) -> None:
+        ledger = _ledger()
+        ledger.apply_fill(_fill("0.30", "2000.00", "1"))
+        ledger.set_stop("1", Decimal("1990.00"))
+        ledger.apply_fill(_fill("-0.10", "2000.00", "1"))
+
+        assert ledger.tickets(SYMBOL)[0].stop_loss == Decimal("1990.00")
+
+    def test_a_netting_position_keeps_its_stop_through_an_add_and_a_reduction(self) -> None:
+        ledger = _ledger("netting")
+        ledger.apply_fill(_fill("0.30", "2000.00", SYMBOL))
+        ledger.set_stop(SYMBOL, Decimal("1990.00"))
+        ledger.apply_fill(_fill("0.20", "2001.00", SYMBOL))
+        ledger.apply_fill(_fill("-0.10", "2002.00", SYMBOL))
+
+        assert ledger.tickets(SYMBOL)[0].stop_loss == Decimal("1990.00")
+
+    def test_a_netting_flip_starts_the_new_position_without_the_old_stop(self) -> None:
+        ledger = _ledger("netting")
+        ledger.apply_fill(_fill("0.30", "2000.00", SYMBOL))
+        ledger.set_stop(SYMBOL, Decimal("1990.00"))
+        ledger.apply_fill(_fill("-0.50", "2000.00", SYMBOL))
+
+        assert ledger.tickets(SYMBOL)[0].stop_loss is None

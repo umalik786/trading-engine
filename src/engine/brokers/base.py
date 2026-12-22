@@ -9,8 +9,9 @@ nothing above this layer is aware of MT5 or of any other venue
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
-from typing import Protocol
+from typing import Literal, Protocol
 
 from engine.core.portfolio import Position
 from engine.core.types import Order
@@ -27,6 +28,22 @@ class BrokerOrderRef:
     """
 
     client_order_id: str
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """An order or stop change the venue refused as a matter of market
+    conditions (PC.3): an entry whose stop is already reached when it would
+    fill (decision B), or a stop moved beyond the current price (case 4).
+    Logged as fully as a fill; not an engine bug, so not raised."""
+
+    ts: datetime
+    symbol: str
+    kind: Literal["entry_stop_reached", "stop_change_beyond_price"]
+    reason: str
+    client_order_id: str | None = None  # the rejected order, for an entry
+    ticket: str | None = None  # the position, for a stop change
+    stop_loss: Decimal | None = None  # the stop that was refused
 
 
 @dataclass(frozen=True)

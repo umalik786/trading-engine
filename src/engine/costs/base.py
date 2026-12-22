@@ -91,6 +91,34 @@ class CostModel(Protocol):
         """
         ...
 
+    def stop_fill_price(
+        self, held: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """Spec §2.8, v3.12 amended v3.13 (2026-12-22). None if `bar` does not
+        reach `stop`; otherwise the stop's fill price. Every comparison and
+        the gap fill use `executable_price` (the corrected spread), never the
+        raw bar spread: a long is reached when the executable sell price at
+        the low <= stop, a short when the executable buy price (the ask) at
+        the high >= stop. Gap: a long whose executable sell at the open is
+        already <= stop, or a short whose ASK at the open is already >= stop,
+        fills there. Otherwise it fills at the stop itself, which is already
+        a closing-side price, so no spread is added again. Then slippage
+        against the trader and the grid rounded against the trader. The gap
+        rule is UNVERIFIED against the venue."""
+        ...
+
+    def loss_per_lot_at_stop(
+        self, direction: Literal["long", "short"], bar: Bar, stop: Decimal
+    ) -> Decimal | None:
+        """Spec §2.8, v3.12 amended v3.13. Money lost by one lot entered at
+        `bar`'s close and stopped at `stop`, estimated on `bar` (the DECIDING
+        bar): the entry fill by `fill_price`'s rules at the close, the stop
+        fill by `stop_fill_price`'s rules without a gap, and both commissions
+        (the entry's opening one lot, the exit's opening none). None when the
+        stop is already reached at the close -- an entry there would be
+        rejected (decision B), so it cannot be sized (operator case 5)."""
+        ...
+
     def financing(
         self,
         position: Position,

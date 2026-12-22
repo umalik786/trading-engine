@@ -41,7 +41,7 @@ saying so, and the engine's own figure is deliberately not shown.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from math import floor
@@ -51,7 +51,7 @@ from harness import FIXTURE_DIR, load_bars_from_csv, run_backtest
 
 from engine.core.instruments import load_instrument_specs
 from engine.core.portfolio import Position
-from engine.core.types import TargetPosition
+from engine.core.types import Bar, TargetPosition
 from engine.costs.configured import ConfiguredCostModel
 from engine.costs.correction_table import load_correction_table
 from engine.costs.profile import load_cost_profile
@@ -71,7 +71,13 @@ POINT = Decimal("0.01")
 
 WEIGHT = Decimal("2.3")
 LONG_STOP = Decimal("2918")
-SHORT_STOP = Decimal("3066")
+# 3065.50 since 2026-12-22 (operator), was 3066. With costs in the risk
+# distance (PC.3, decision 6), 3066 sized L4 the same whether costs were
+# left out or the deciding bar's open was read for its close, so the run
+# could no longer catch either bug. A search of every 0.01 stop (pass/fail
+# only) found stops passing every fixture check and never reached only in
+# 3046.20-3046.84 and 3065.25-3065.89; 3065.50 is the middle of the upper band.
+SHORT_STOP = Decimal("3065.50")
 
 
 # --- the lot-size table: L1-L8 -------------------------------------------------
@@ -91,8 +97,11 @@ class LotCase:
 LOT_CASES = [
     LotCase("L1", WEIGHT, None, Decimal("0.75"), note="weight 2.3, long, from flat"),
     LotCase("L2", -WEIGHT, None, Decimal("-0.75"), note="weight 2.3, short, from flat"),
-    LotCase("L3", Decimal(1), LONG_STOP, Decimal("2.70"), note="stop 2918, long"),
-    LotCase("L4", Decimal(-1), SHORT_STOP, Decimal("-0.25"), note="stop 3066, short"),
+    # L3, L4: the operator's figures recomputed 2026-12-22 with costs in the
+    # risk distance (PC.3, decision 6), without seeing any engine value. The
+    # 3c.3 figures (2.70, -0.25 at stop 3066) were sized from the raw distance.
+    LotCase("L3", Decimal(1), LONG_STOP, Decimal("2.45"), note="stop 2918, long"),
+    LotCase("L4", Decimal(-1), SHORT_STOP, Decimal("-0.25"), note="stop 3065.50, short"),
     LotCase("L5", Decimal("0.4"), None, Decimal("0"), note="weight 0.4: below the minimum"),
     LotCase("L6", Decimal(10), None, Decimal("3.00"), note="weight 10: above the maximum"),
     LotCase(
@@ -154,12 +163,24 @@ def _spec():
 
 @pytest.mark.parametrize("case", LOT_CASES, ids=lambda case: case.name)
 def test_lot_size_matches_the_hand_computed_figure(case: LotCase) -> None:
+    if case.expected is None:
+        pytest.skip(
+            f"{case.name}: awaiting the operator's figure (PC.3, decision 6). Skipped "
+            "BEFORE sizing, so the engine's value is never computed or shown."
+        )
     sizer = EquitySizer(load_sizing_config(SIZING))
+    bar = _deciding_bar()
+    # PC.3 (operator, 2026-12-22): a stop case gets the loss per lot at the stop
+    # from the run's own cost model, as the harness gives it; others keep None.
+    loss = None
+    if case.stop is not None:
+        direction = "long" if case.weight > 0 else "short"
+        loss = _model().loss_per_lot_at_stop(direction, bar, case.stop)
     lots = sizer.size(
         _target(case.weight, case.stop),
         Book(case.equity, case.balance),
         {},
-        SizingContext(bar=_deciding_bar(), committed=Decimal(0), spec=_spec()),
+        SizingContext(bar=bar, committed=Decimal(0), spec=_spec(), loss_per_lot_at_stop=loss),
     )
     if case.expected is None:
         pytest.fail(
@@ -183,7 +204,9 @@ class RunCase:
 RUN_CASES = [
     RunCase("long-weight", "L1", Decimal("6831.375")),
     RunCase("short-weight", "L2", Decimal("-7218.375")),
-    RunCase("long-stop", "L3", Decimal("24592.95")),
+    # The operator's figures recomputed 2026-12-22 (PC.3, decision 6; L4 at stop
+    # 3065.50), without seeing any engine value. 3c.3's were 24592.95 and -2406.125.
+    RunCase("long-stop", "L3", Decimal("22315.825")),
     RunCase("short-stop", "L4", Decimal("-2406.125")),
 ]
 
@@ -219,6 +242,11 @@ def _run(name: str):
 
 @pytest.mark.parametrize("case", RUN_CASES, ids=lambda case: case.name)
 def test_reference_strategy_matches_the_hand_computed_figure(case: RunCase) -> None:
+    if case.expected_pnl is None:
+        pytest.skip(
+            f"{case.name}: awaiting the operator's figure (PC.3, decision 6). Skipped "
+            "BEFORE the run, so the engine's values are never computed or shown."
+        )
     result = _run(case.name)
     expected_side = "buy" if case.name.startswith("long") else "sell"
 
@@ -270,10 +298,26 @@ def test_the_fixture_can_catch_each_sizer_bug() -> None:
         Fraction(spec.volume_max),
     )
     size = Fraction(spec.contract_size)
+    model = _model()
+
+    def as_if_decided_at(price) -> Bar:
+        """The deciding bar with its close replaced by `price` -- the bar a
+        sizer that read the wrong price would effectively size from."""
+        return replace(bar, close=Decimal(price))
 
     def raw(case: LotCase, price) -> Fraction:
+        """Lots before rounding. A stop is sized from the COST-INCLUSIVE
+        loss per lot (PC.3, decision 6), from the same cost model the run
+        uses, never from the raw distance."""
         if case.stop is None:
             return abs(Fraction(case.weight)) * Fraction(case.equity) / (size * Fraction(price))
+        direction = "long" if case.weight > 0 else "short"
+        loss = model.loss_per_lot_at_stop(direction, as_if_decided_at(price), case.stop)
+        require(loss is not None, f"{case.name}: the stop is already reached at that price")
+        return risk * Fraction(case.equity) / Fraction(loss)
+
+    def raw_distance(case: LotCase, price) -> Fraction:
+        """The 3c.3 formula, costs left out: what the decision-6 break gives."""
         return risk * Fraction(case.equity) / (size * abs(Fraction(price) - Fraction(case.stop)))
 
     def down(x: Fraction, unit: Fraction = step) -> Fraction:
@@ -299,6 +343,14 @@ def test_the_fixture_can_catch_each_sizer_bug() -> None:
         r = raw(cases[name], bar.close)
         require(down(r) != down(r, low), f"{name}: rounding to the step and to the minimum agree")
 
+    # Costs left out of the risk distance (the decision-6 break, PC.3): moves
+    # both stop runs.
+    for name in ("L3", "L4"):
+        require(
+            down(raw(cases[name], bar.close)) != down(raw_distance(cases[name], bar.close)),
+            f"{name}: sizing with and without costs in the distance gives the same size",
+        )
+
     # The deciding bar's open instead of its close: moves both stop runs.
     for name in ("L3", "L4"):
         require(
@@ -309,7 +361,6 @@ def test_the_fixture_can_catch_each_sizer_bug() -> None:
     # Both stops lie beyond every price the held position sees, so the run
     # never stops on them: long against the bid low, short against the ask high.
     bars = load_bars_from_csv(FIXTURE_DIR / FIXTURE, SYMBOL)
-    model = _model()
     require(
         all(model.executable_price("sell", b, b.low) > LONG_STOP for b in bars[1:]),
         "the long stop is reached in the fixture",

@@ -373,13 +373,6 @@ class TestBrokerMode:
         with pytest.raises(ValueError, match="position mode"):
             SimBroker(cost_model=ZeroCostModel(), portfolio=portfolio, position_mode="hedging")
 
-    def test_an_order_carrying_a_stop_loss_is_refused_until_stops_are_built(self) -> None:
-        """Stop execution is PC.3. Accepting the field and ignoring it would
-        run straight through the stop."""
-        broker, _ = _broker("hedging")
-        with pytest.raises(NotImplementedError, match=r"PC.3"):
-            broker.submit(_mode_order("buy", "0.10", 0, stop_loss=Decimal("1990.00")))
-
 
 # --- the opening part of each fill (spec v3.12, §2.8; phase PC.2) ------------
 

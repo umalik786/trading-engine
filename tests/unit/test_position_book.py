@@ -15,7 +15,7 @@ from decimal import Decimal
 import pytest
 
 from engine.core.portfolio import Portfolio
-from engine.core.positions import PlanError, PositionBook
+from engine.core.positions import PlanError, PositionBook, StopRemovalRefusedError
 from engine.core.types import Fill, Order, PositionMode, TargetPosition
 
 SYMBOL = "XAUUSD"
@@ -273,3 +273,312 @@ class TestRebalancing:
             confidence=None,
         )
         assert book.holds(other, Decimal("0.50")) is False
+
+
+# --- stops: assess, consume, and stops on planned orders (PC.3) ---------------
+
+
+def _stop_target(
+    weight: str, stop: str | None, *, take_profit: str | None = None
+) -> TargetPosition:
+    return TargetPosition(
+        symbol=SYMBOL,
+        quantity=None,
+        weight=Decimal(weight),
+        stop_price=Decimal(stop) if stop else None,
+        take_profit=Decimal(take_profit) if take_profit else None,
+        reason="r",
+        confidence=None,
+    )
+
+
+def _qty_stop_target(lots: str, stop: str | None) -> TargetPosition:
+    return TargetPosition(
+        symbol=SYMBOL,
+        quantity=Decimal(lots),
+        weight=None,
+        stop_price=Decimal(stop) if stop else None,
+        take_profit=None,
+        reason="r",
+        confidence=None,
+    )
+
+
+def _two_shorts() -> PositionBook:
+    return _book("hedging", ("-0.30", "1"), ("-0.20", "2"))
+
+
+def _assess(book: PositionBook, target: TargetPosition, committed: str, pending: bool = False):
+    return book.assess(target, Decimal(committed), opening_pending=pending)
+
+
+class TestAssess:
+    """What the engine does with a target before asking the sizer (spec
+    §2.10, v3.13). "held": nothing. "consumed": nothing, a `stopped_out`
+    note. "tighten": move every ticket's stop, keep the lots. "reduce_only":
+    size, never above what is held, then move the stops. "size": size and
+    plan the difference."""
+
+    def test_a_take_profit_is_refused_until_phase_6(self) -> None:
+        with pytest.raises(ValueError, match="take-profit"):
+            _assess(_book("hedging"), _stop_target("1", "1990", take_profit="2050"), "0")
+
+    def test_nothing_recorded_is_sized(self) -> None:
+        assert _assess(_book("hedging"), _stop_target("1", "1990"), "0") == "size"
+
+    def test_the_identical_target_is_held(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        assert _assess(book, _stop_target("1", "1990"), "0.50") == "held"
+
+    def test_a_weight_change_without_stops_is_sized(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("0.5", None))
+        assert _assess(book, _stop_target("0.8", None), "0.50") == "size"
+
+    def test_a_long_stop_raised_is_tightened(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        assert _assess(book, _stop_target("1", "1995"), "0.50") == "tighten"
+
+    def test_a_short_stop_lowered_is_tightened(self) -> None:
+        book = _two_shorts()
+        book.record_sizing(_stop_target("-1", "2010"))
+        assert _assess(book, _stop_target("-1", "2005"), "-0.50") == "tighten"
+
+    def test_a_long_stop_lowered_is_widened_reduce_only(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        assert _assess(book, _stop_target("1", "1980"), "0.50") == "reduce_only"
+
+    def test_a_short_stop_raised_is_widened_reduce_only(self) -> None:
+        book = _two_shorts()
+        book.record_sizing(_stop_target("-1", "2010"))
+        assert _assess(book, _stop_target("-1", "2020"), "-0.50") == "reduce_only"
+
+    def test_a_stop_added_to_a_position_without_one_is_reduce_only(self) -> None:
+        """Addition 6: attach, re-size, only ever reduce -- whatever the old
+        weight (a stop target's weight is +-1, 3c.3 decision C)."""
+        book = _two_longs()
+        book.record_sizing(_stop_target("0.5", None))
+        assert _assess(book, _stop_target("1", "1990"), "0.50") == "reduce_only"
+
+    def test_removing_a_stop_is_refused(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        with pytest.raises(StopRemovalRefusedError):
+            _assess(book, _stop_target("0.5", None), "0.50")
+
+    def test_a_stop_change_while_an_opening_order_is_unfilled_is_refused(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        with pytest.raises(PlanError, match="unfilled"):
+            _assess(book, _stop_target("1", "1995"), "0.50", pending=True)
+
+    def test_a_change_of_direction_is_sized(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        assert _assess(book, _stop_target("-1", "2010"), "0.50") == "size"
+
+    def test_a_quantity_target_with_a_changed_stop_is_sized(self) -> None:
+        """The quantity sets the lots, so it may increase; the engine moves
+        every ticket's stop when the decision is made (operator, 2026-12-22)."""
+        book = _two_longs()
+        book.record_sizing(_qty_stop_target("0.50", "1990"))
+        assert _assess(book, _qty_stop_target("0.80", "1985"), "0.50") == "size"
+
+    def test_a_quantity_target_removing_its_stop_is_refused(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_qty_stop_target("0.50", "1990"))
+        with pytest.raises(StopRemovalRefusedError):
+            _assess(book, _qty_stop_target("0.50", None), "0.50")
+
+    def test_the_stop_in_force_is_the_last_one_recorded(self) -> None:
+        book = _two_longs()
+        assert book.stop_in_force(SYMBOL) is None
+        book.record_sizing(_qty_stop_target("0.50", "1990"))
+        assert book.stop_in_force(SYMBOL) == Decimal("1990")
+
+
+class TestConsume:
+    """Decision 4 and decision B: a stop-out, or a rejected entry, consumes
+    its target. Identical means symbol, direction and stop (case 2, not
+    weight); anything with another direction or stop clears it (case 3)."""
+
+    def test_the_consumed_target_is_not_sized_again(self) -> None:
+        book = _book("hedging")
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("1", "1990"), "0") == "consumed"
+
+    def test_identical_means_direction_and_stop_not_size(self) -> None:
+        book = _book("hedging")
+        book.consume(_qty_stop_target("0.30", "1990"), by="stop_out")
+        assert _assess(book, _qty_stop_target("0.50", "1990"), "0") == "consumed"
+
+    def test_consumed_with_lots_still_held_means_no_new_orders(self) -> None:
+        """Addition 4: after a rejected add the held lots stay held."""
+        book = _two_longs()
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("1", "1990"), "0.50") == "consumed"
+
+    def test_a_changed_stop_clears_it(self) -> None:
+        book = _book("hedging")
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("1", "1985"), "0") == "size"
+        assert _assess(book, _stop_target("1", "1990"), "0") == "size"
+
+    def test_a_flat_target_clears_it(self) -> None:
+        book = _book("hedging")
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("0", None), "0") == "size"
+        assert _assess(book, _stop_target("1", "1990"), "0") == "size"
+
+    def test_the_book_says_why_a_target_was_consumed(self) -> None:
+        """So the engine can write "stopped_out" after a real stop-out and
+        "entry_rejected" after a decision-B rejection (operator, 2026-12-22)."""
+        book = _book("hedging")
+        assert book.consumed_by(SYMBOL) is None
+        book.consume(_stop_target("1", "1990"), by="rejected_entry")
+        assert book.consumed_by(SYMBOL) == "rejected_entry"
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert book.consumed_by(SYMBOL) == "stop_out"
+
+    def test_a_change_of_direction_clears_it(self) -> None:
+        book = _book("hedging")
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("-1", "2010"), "0") == "size"
+        assert _assess(book, _stop_target("1", "1990"), "0") == "size"
+
+
+def _plan_stops(book: PositionBook, target: str, stop: str | None) -> list[tuple]:
+    orders = book.plan(
+        SYMBOL,
+        Decimal(target),
+        pending_orders=(),
+        intent_id=INTENT,
+        stop_loss=Decimal(stop) if stop else None,
+    )
+    return [(o.side, o.quantity, o.closes_ticket, o.stop_loss) for o in orders]
+
+
+class TestPlannedStops:
+    def test_a_hedging_increase_carries_the_stop(self) -> None:
+        assert _plan_stops(_two_longs(), "0.80", "1990") == [("buy", D("0.30"), None, D("1990"))]
+
+    def test_hedging_closes_carry_no_stop_and_the_flips_open_does(self) -> None:
+        assert _plan_stops(_two_longs(), "-0.20", "2010") == [
+            ("sell", D("0.30"), "1", None),
+            ("sell", D("0.20"), "2", None),
+            ("sell", D("0.20"), None, D("2010")),
+        ]
+
+    def test_a_netting_increase_carries_the_stop(self) -> None:
+        book = _book("netting", ("0.30", ""), ("0.20", ""))
+        assert _plan_stops(book, "0.80", "1990") == [("buy", D("0.30"), None, D("1990"))]
+
+    def test_a_netting_reduction_carries_no_stop(self) -> None:
+        book = _book("netting", ("0.30", ""), ("0.20", ""))
+        assert _plan_stops(book, "0.10", "1990") == [("sell", D("0.40"), None, None)]
+
+    def test_a_netting_flip_into_a_stop_target_is_close_then_open(self) -> None:
+        """Addition 2: so a decision-B rejection of the opening order leaves
+        the account flat, as under hedging."""
+        book = _book("netting", ("0.30", ""), ("0.20", ""))
+        assert _plan_stops(book, "-0.20", "2010") == [
+            ("sell", D("0.50"), None, None),
+            ("sell", D("0.20"), None, D("2010")),
+        ]
+
+    def test_a_netting_flip_without_a_stop_is_still_one_order(self) -> None:
+        book = _book("netting", ("0.30", ""), ("0.20", ""))
+        assert _plan_stops(book, "-0.20", None) == [("sell", D("0.70"), None, None)]
+
+
+# --- PC.3 fixes (operator, 2026-12-22) ----------------------------------------
+
+
+class TestRejectedMoveThenStopOut:
+    """Operator decision 3: a stop move was rejected, then the OLD stop was
+    hit. The stop-out consumes both the old target and the rejected one; a
+    target with any other stop or direction still clears it."""
+
+    def test_the_stop_out_consumes_the_rejected_target_too(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        book.record_rejected_stop(_stop_target("1", "2001"))
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("1", "2001"), "0") == "consumed"
+        assert _assess(book, _stop_target("1", "1990"), "0") == "consumed"
+
+    def test_any_other_stop_still_clears_both(self) -> None:
+        book = _two_longs()
+        book.record_sizing(_stop_target("1", "1990"))
+        book.record_rejected_stop(_stop_target("1", "2001"))
+        book.consume(_stop_target("1", "1990"), by="stop_out")
+        assert _assess(book, _stop_target("1", "1985"), "0") == "size"
+        assert _assess(book, _stop_target("1", "2001"), "0") == "size"
+
+    def test_a_move_that_later_succeeded_is_not_consumed(self) -> None:
+        book = _two_longs()
+        book.record_rejected_stop(_stop_target("1", "2001"))
+        book.record_sizing(_stop_target("1", "1995"))
+        book.consume(_stop_target("1", "1995"), by="stop_out")
+        assert _assess(book, _stop_target("1", "2001"), "0") == "size"
+
+
+def _order_for(side: str, lots: str, closes: str | None = None) -> Order:
+    return _pending(side, lots, closes=closes)
+
+
+class TestOpeningPending:
+    """Whether an unfilled order for the symbol OPENS or adds (fix 2). Under
+    netting there are no tickets: an order opens if the book is flat, it is
+    in the held direction, or it goes through zero. A pending close is not
+    an opening order. Under hedging an order naming no ticket opens."""
+
+    def test_netting_from_flat_an_order_opens(self) -> None:
+        book = _book("netting")
+        assert book.opening_pending(SYMBOL, [_order_for("buy", "0.10")]) is True
+
+    def test_netting_an_add_in_the_held_direction_opens(self) -> None:
+        book = _book("netting", ("0.30", ""))
+        assert book.opening_pending(SYMBOL, [_order_for("buy", "0.10")]) is True
+
+    def test_netting_a_pending_close_is_not_an_opening_order(self) -> None:
+        book = _book("netting", ("0.30", ""))
+        assert book.opening_pending(SYMBOL, [_order_for("sell", "0.10")]) is False
+
+    def test_netting_an_order_through_zero_opens(self) -> None:
+        book = _book("netting", ("0.30", ""))
+        assert book.opening_pending(SYMBOL, [_order_for("sell", "0.50")]) is True
+
+    def test_hedging_an_order_naming_no_ticket_opens(self) -> None:
+        assert _two_longs().opening_pending(SYMBOL, [_order_for("buy", "0.10")]) is True
+
+    def test_hedging_a_close_naming_its_ticket_is_not_an_opening_order(self) -> None:
+        book = _two_longs()
+        assert book.opening_pending(SYMBOL, [_order_for("sell", "0.10", closes="1")]) is False
+
+    def test_another_symbols_order_does_not_count(self) -> None:
+        other = Order(
+            client_order_id="x:0",
+            symbol="EURUSD",
+            side="buy",
+            quantity=Decimal("0.10"),
+            order_type="market",
+            limit_price=None,
+            stop_price=None,
+            intent_id="x",
+        )
+        assert _book("netting").opening_pending(SYMBOL, [other]) is False
+
+
+class TestDirectionChangeWhileOpeningPending:
+    @pytest.mark.parametrize("mode", ["netting", "hedging"])
+    def test_a_change_of_direction_while_an_opening_order_is_unfilled_is_refused(
+        self, mode: PositionMode
+    ) -> None:
+        book = _book(mode, ("0.30", "1"), ("0.20", "2"))
+        book.record_sizing(_qty_stop_target("0.50", None))
+        with pytest.raises(PlanError, match="unfilled"):
+            _assess(book, _qty_stop_target("-0.20", None), "0.60", pending=True)

@@ -89,8 +89,25 @@ def _target(quantity=None, weight=None, stop=None) -> TargetPosition:
     )
 
 
-def _context(bar: Bar | None = None, committed: str = "0", spec=SPEC) -> SizingContext:
-    return SizingContext(bar=bar or _bar(), committed=Decimal(committed), spec=spec)
+def _context(
+    bar: Bar | None = None, committed: str = "0", spec=SPEC, loss: Decimal | None = None
+) -> SizingContext:
+    return SizingContext(
+        bar=bar or _bar(), committed=Decimal(committed), spec=spec, loss_per_lot_at_stop=loss
+    )
+
+
+_ZERO_COST = object()  # "work out the zero-cost loss per lot", the default below
+
+
+def _zero_cost_loss(target: TargetPosition, bar: Bar) -> Decimal | None:
+    """The loss per lot a ZERO-COST model gives (PC.3): the distance from the
+    deciding close to the stop, times the contract size. The rounding and
+    formula tests below are about the sizer's arithmetic, not about costs,
+    so they use it; TestLossPerLot uses losses that include costs."""
+    if target.stop_price is None:
+        return None
+    return abs(bar.close - target.stop_price) * SPEC.contract_size
 
 
 def _sizer(risk: str = "0.01") -> EquitySizer:
@@ -98,10 +115,13 @@ def _sizer(risk: str = "0.01") -> EquitySizer:
 
 
 def _size(  # noqa: PLR0913 -- one keyword per input a test varies
-    target, *, book=None, bar=None, committed="0", sizer=None, spec=SPEC
+    target, *, book=None, bar=None, committed="0", sizer=None, spec=SPEC, loss=_ZERO_COST
 ) -> Decimal:
     sizer = sizer or _sizer()
-    return sizer.size(target, book or Book(), {}, _context(bar, committed, spec))
+    bar = bar or _bar()
+    if loss is _ZERO_COST:
+        loss = _zero_cost_loss(target, bar)
+    return sizer.size(target, book or Book(), {}, _context(bar, committed, spec, loss))
 
 
 # --- FixedQuantitySizer (unchanged behaviour, new contract) -------------------
@@ -228,6 +248,34 @@ class TestStop:
     def test_risk_fraction_comes_from_config(self) -> None:
         # 0.02 x 100,000 / 2000 = 1.00.
         assert _size(_target(weight="1", stop="1980"), sizer=_sizer("0.02")) == Decimal("1.00")
+
+
+class TestLossPerLot:
+    """PC.3 (decision 6, spec §2.5): a stop target is sized by the risk
+    budget divided by the loss per lot at the stop, costs included, which
+    the engine asks the cost model for on the deciding bar. The raw
+    distance understated it. Budget throughout: 0.01 x 100,000 = 1,000."""
+
+    def test_a_long_stop_is_sized_from_the_loss_per_lot(self) -> None:
+        # 1000 / 2500.00 = 0.40 (the raw distance, 20 x 100 = 2000, gives 0.50)
+        target = _target(weight="1", stop="1980")
+        assert _size(target, loss=Decimal("2500.00")) == Decimal("0.40")
+
+    def test_a_short_stop_is_sized_from_the_loss_per_lot(self) -> None:
+        target = _target(weight="-1", stop="2020")
+        assert _size(target, loss=Decimal("2500.00")) == Decimal("-0.40")
+
+    def test_it_rounds_down_to_the_step(self) -> None:
+        # 1000 / 1047.00 = 0.9551... = 19.1 steps of 0.05 -> 19 -> 0.95
+        target = _target(weight="1", stop="1990")
+        assert _size(target, loss=Decimal("1047.00")) == Decimal("0.95")
+
+    def test_a_stop_target_without_a_loss_per_lot_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="loss per lot"):
+            _size(_target(weight="1", stop="1980"), loss=None)
+
+    def test_a_weight_target_ignores_the_loss_per_lot(self) -> None:
+        assert _size(_target(weight="1"), loss=Decimal("9999")) == Decimal("0.50")
 
 
 # --- the volume limits --------------------------------------------------------

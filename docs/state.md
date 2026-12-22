@@ -142,8 +142,197 @@ netting flip; store not reloaded on restart).
     APPROXIMATION inside the bar (the true time lies in [open, close) and is unknown),
     consistent with the rollover rule, which treats the position as gone before the
     bar's close.
-- **PC.3 status: docs committed 2026-12-22; tests first next (shown failing, then stop
-  for the operator).**
+- **PC.3 status: BUILT 2026-12-22, code NOT committed (operator).** Now 856 passed,
+  0 failed, 4 skipped (after the L4 stop and the three fixes below); first build: 831
+  passed, 1 failed, 4 skipped. The failure is the redone 3c.3 fixture check (below); the skips are L3, L4
+  and both stop runs, awaiting the operator's figures. No test's expected value was
+  changed during the build.
+  - **Added before the build (operator, 2026-12-22), each shown failing against the
+    pre-build code:** two instruments (gold and EURUSD: a bar never triggers, fills or
+    moves another symbol's stop); quantity targets move every ticket's stop at the
+    decision, lots may increase, removing the stop refused; a rejected stop move keeps the
+    old stop, is retried when restated, succeeds once price allows, and orders no
+    increase; a stop added beyond the price keeps the lots, notes, retries, never closes;
+    the overrun is exactly 0.00 with spread, slippage and commission on when the estimate
+    comes true, commission in the actual loss, swap not.
+  - **Notes:** `entry_rejected` (rejected entry) is separate from `stopped_out` (real
+    stop-out); `stop_rejected` for a refused stop move. Spec §2.8 `loss_per_lot_at_stop`
+    may return None; the superseded v3.12 `stop_fill_price` text deleted.
+  - **Interfaces (approved):** `CostModel.stop_fill_price`/`loss_per_lot_at_stop`, the
+    shared rule in `costs/stop_rules.py`; `ZeroCostModel(contract_sizes=...)`;
+    `SizingContext.loss_per_lot_at_stop`; `Position.stop_loss`, `Portfolio.set_stop`;
+    `SimBroker.execute_stops`/`modify_stop`/`rejections`, `Rejection` (brokers/base.py);
+    `PositionBook.assess`/`consume(by=...)`/`consumed_by`/`stop_in_force`; harness
+    `StopOut`, `RolloverInsideStoppedBarError`; the 3c.3 `StopNotExecutedError` guard
+    deleted.
+  - **3c.3 fixture check, redone with the cost-inclusive loss per lot** (messages only):
+    L3 (stop 2918) passes every check. **L4 (stop 3066) can no longer catch two of its
+    bugs:** costs left out of the distance, and the deciding bar's open read for its
+    close, both give the same size. Every 0.01 stop up to 3200 was searched (labels
+    only, no values): stops that pass EVERY check and are never reached exist only in
+    3046.20-3046.84 and 3065.25-3065.89. **Proposed: L4 stop 3065.50** (middle of the
+    upper band, 0.50 below 3066). Not changed; the operator decides. Until then the check
+    fails, correctly.
+  - **L4 stop moved to 3065.50 (operator, 2026-12-22)**, and the short-stop run with it
+    (one constant). **Why:** with costs in the risk distance (decision 6), 3066 sized L4
+    the same with and without costs and from the open as from the close, so the run could
+    catch neither bug; 3065.50 is the middle of the only band near it whose stops pass
+    every check and are never reached. Fixture check rerun: all pass (messages only). The
+    operator's L4 and short-stop figures are computed at 3065.50.
+  - **Fixed 2026-12-22, tests first and shown failing, both modes:**
+    - **Case 5 on a flip:** the new target's stop already reached at the deciding close ->
+      close the held position, do not open, `stop_beyond_entry`, not consumed.
+    - **Netting opening orders:** adding or changing a stop, or changing direction (a flat
+      target included), while an opening order is unfilled raises `PlanError`, as in
+      hedging, with or without a stop on that order; a pending close is not an opening
+      order (`PositionBook.opening_pending`). Reached with gold and EURUSD interleaved.
+      Already passing before the fix, and why: hedging's "adding a stop" (any order naming
+      no ticket already counted); both modes' "changing a stop" (that opening order
+      carried a stop, which netting already counted); both modes' "a pending close is not
+      an opening order" (never counted). Hedging's "changing direction" raised PlanError
+      before, but from the planner ("no ticket yet"), not the refusal.
+    - **Operator decision 3:** a rejected stop move, then the old stop hit -> the stop-out
+      consumes both targets; any other stop or direction clears it
+      (`PositionBook.record_rejected_stop`). Spec §2.10.
+    After the fixes: **856 passed, 0 failed, 4 skipped** (L3, L4, both stop runs).
+  - **Operator's hand figures entered 2026-12-22** (computed without seeing any engine
+    value): L3 2.45, L4 -0.25 (stop 3065.50), long-stop run 22315.825, short-stop run
+    -2406.125. Suite: **858 passed, 2 failed, 0 skipped.** Both stop runs PASS -- and each
+    asserts that its filled lots equal L3's or L4's figure. The two failures are the
+    L3 and L4 LOT-TABLE tests, and they are NOT a mismatch: both raise ValueError ("a stop
+    target needs the loss per lot at the stop") before comparing anything, because the
+    lot-table test builds `SizingContext` without `loss_per_lot_at_stop`
+    (test_sizer_vs_hand_figures.py:176). A test defect introduced in PC.3 by Claude and
+    hidden while the two cases were skipped before sizing. Figures, engine and test NOT
+    changed (operator); awaiting approval to make the test pass the loss per lot from the
+    run's own cost model, as the harness does. Prediction recheck held until then.
+    **Fixed with operator approval:** the lot-table test now gives a stop case the loss
+    per lot from `_model()`; cases without a stop keep None; nothing else changed. Suite:
+    **860 passed, 0 failed, 0 skipped** -- all four operator figures match.
+- **PC.3 held breaks -- predictions written 2026-12-22 BEFORE any run; NOT run.**
+  Counted against the current baseline; the redone 3c.3 fixture check (failing until the
+  L4 stop is chosen) and the four skipped cases are left out of every prediction and
+  will be added when the operator's stop and figures land. "x2" = both modes.
+  - **P1 short stop triggered on the bid** (`stop_rules.reached_at`, a short reads the
+    executable SELL price): 11 -- stop costs: short reached on the ask, short fill pays
+    slippage, short gap test reads the ask, short corrected spread, short slippage off
+    the grid, None when a short's stop is reached at the close; SimBroker: short stop
+    move beyond the ask rejected, short entry judged on the ask; wiring: case 5 (stop
+    already reached at the close) x2; sizer wiring: short stop executed on the ask.
+  - **P2 gap filled at the stop** (`stop_rules.stop_base` returns the stop on a gap): 9 --
+    stop costs: long gap at the bid open, long gap slippage, short gap test reads the
+    ask, short gap at the ask open, zero-cost long gap; wiring: gap overrun x2, moved-
+    stop flag x2.
+  - **P3 stop slippage dropped** (`ConfiguredCostModel._slipped` returns the price): 11 --
+    stop costs: long fill slippage, long gap slippage, long off-grid, short fill
+    slippage, short off-grid; loss per lot: long, short, round turn, percentage; wiring:
+    overrun exactly zero x2.
+  - **P4 consumption ignored** (re-entry after a stop-out or a rejected entry; `assess`
+    never returns "consumed"): 16 -- book: consumed not sized again, identical by
+    direction and stop, consumed with lots held; wiring: one stop closes every ticket
+    x2, consumed noted x2, rollover while held x2, no rollover at the stopped bar's
+    close x2, rollover inside a bar without a stop x2, rejected entry consumes its
+    target x2; sizer wiring: long stopped on the fill bar.
+  - **P5 tightening re-sizes** (`assess` returns "size" for a tightened stop): 6 -- book:
+    long raised, short lowered; wiring: decision A x2, rejected stop move retried x2.
+  - **P6 stops checked before the bar's fills** (harness step 2b moved before step 2):
+    1 -- sizer wiring: long stopped on the fill bar.
+  - **P7 rollover charged after a stop** (harness step 3 moved before step 2b): 2 --
+    wiring: no rollover at the stopped bar's close x2.
+  - **P8 decision B ignored** (`SimBroker._entry_stop_already_reached` returns False): 7
+    -- SimBroker: long entry rejected, short entry judged on the ask, netting rejected
+    add keeps its lots; wiring: rejected flip leaves both flat x2, rejected entry
+    consumes its target x2.
+  - **P9 short gap filled at the bid open** (operator; the gap fill reads the SELL side
+    for a short): 2 -- stop costs: short gap test reads the ask, short gap at the ask
+    open.
+  - **P10 stops checked against another symbol's bar** (operator; `execute_stops` reads
+    every position, not only `bar.symbol`'s): 6 -- SimBroker: EURUSD bar stops EURUSD
+    and never gold x2, stop move judged on its own symbol's last bar x2 (gold is stopped
+    during setup); wiring: one symbol's bar never triggers another's stop x2.
+  - **Rechecked 2026-12-22 against the fixes' new tests and the L4 stop (still NOT run).**
+    The originals above stand; the rechecked prediction is written beside each, not over
+    it. The 3c.3 fixture check now passes at baseline, so it enters every prediction;
+    the four skipped cases stay out.
+    - P1: original 11 -> **rechecked 13**: + the flip-into-a-reached-stop test x2 (the
+      short's stop is judged on the bid, so case 5 is missed and the flip goes ahead).
+      Fixture check: passes (the break moves only the case-5 test at the close; L4's
+      stop is far above it).
+    - P2: original 9 -> **rechecked 9**, unchanged. Fixture check: passes (no gap in the
+      loss per lot).
+    - P3: original 11 -> **rechecked 11** among the other tests. **Fixture check: NOT
+      predicted** -- whether dropping slippage from the loss per lot moves L3 or L4 across
+      a rounding step depends on their sizes, which stay withheld until the operator's
+      figures; it will be predicted then.
+    - P4: original 16 -> **rechecked 19**: + book "the stop-out consumes the rejected
+      target too", + rejected-move-then-stop-out wiring x2. Fixture check: passes.
+    - P5: original 6 -> **rechecked 6**, unchanged (the rejected-move test rejects before
+      any sizing; the opening-order refusal comes before the tighten decision). Fixture
+      check: passes.
+    - P6: original 1 -> **rechecked 1**. Fixture check: passes.
+    - P7: original 2 -> **rechecked 2**. Fixture check: passes.
+    - P8: original 7 -> **rechecked 7**. Fixture check: passes.
+    - P9: original 2 -> **rechecked 2**. Fixture check: passes.
+    - P10: original 6 -> **rechecked 8**: + "a pending close is not an opening order" x2
+      (gold is stopped on a EURUSD bar, and the run then refuses the restated target).
+      Fixture check: passes.
+  - **P11 costs left out of the loss per lot at the stop** (`ConfiguredCostModel.
+    loss_per_lot_at_stop` returns |close - stop| x contract size): 8 -- stop costs: loss
+    per lot long, short, round turn, percentage, deciding close not open; wiring: overrun
+    exactly zero x2; the 3c.3 fixture check ("L3: sizing with and without costs in the
+    distance gives the same size").
+  - **P12 the deciding bar's open used for its close in that loss** (the entry is priced
+    from `bar.open`): 6 -- stop costs: loss per lot long, short, round turn, percentage,
+    deciding close not open; the 3c.3 fixture check ("open and close give the same
+    size"). The overrun-zero wiring passes (its deciding bar opens at its close).
+  - **Rechecked again 2026-12-22 with the four 3c.3 stop cases ACTIVE** (operator's
+    figures entered and matching) and the fixture check active; NOT run. Worked from the
+    code; for P3, P11, P12 an independent calculator built from the UNBROKEN model's parts
+    (it first reproduced the model's own L3/L4 sizes) said only whether L3 and L4 change
+    lots -- they do under all three. P1, P2, P4-P10 cannot reach the four cases: their stops
+    are never reached, nothing is rejected or moved, one symbol. Earlier predictions above
+    stand. Full failing set, "x2" = both modes:
+    - **P1: 13 -> 13** (unchanged by the four cases):
+      test_stop_costs.py: TestShortStop::test_reached_on_the_ask_fills_at_the_stop_without_the_spread_again, ::test_the_fill_pays_slippage, ::test_the_gap_test_reads_the_ask_at_the_open, ::test_the_trigger_reads_the_corrected_spread_not_the_raw_bar_spread, ::test_slippage_off_the_grid_is_rounded_against_the_trader; TestLossPerLot::test_none_when_a_shorts_stop_is_already_reached_at_the_close.
+      test_sim_stops.py: TestModifyStop::test_a_short_stop_moved_beyond_the_current_ask_is_rejected; TestEntryWithItsStopAlreadyReached::test_a_short_is_judged_on_the_ask_not_the_bid.
+      test_stop_wiring.py: test_a_stop_already_reached_at_the_close_is_sized_again_next_bar x2; test_a_flip_into_a_stop_already_reached_closes_and_does_not_open x2.
+      test_sizer_wiring.py: test_a_short_stop_is_executed_on_the_ask.
+    - **P2: 9 -> 9** (unchanged):
+      test_stop_costs.py: TestLongStop::test_a_gap_fills_at_the_bid_open, ::test_a_gap_fill_pays_slippage; TestShortStop::test_the_gap_test_reads_the_ask_at_the_open, ::test_a_gap_fills_at_the_ask_open_not_the_bid_open; TestZeroCostStops::test_a_long_gap_fills_at_the_open.
+      test_stop_wiring.py: test_a_gap_through_the_stop_is_an_overrun x2; test_a_ticket_whose_stop_was_moved_is_flagged x2.
+    - **P3: 11 (fixture check not predicted) -> 16** (+5: L3 and L4 change lots without the stop's slippage, so both lot tests and both runs fail; and the fixture check, now predictable):
+      test_stop_costs.py: TestLongStop::test_the_fill_pays_slippage, ::test_a_gap_fill_pays_slippage, ::test_slippage_off_the_grid_is_rounded_against_the_trader; TestShortStop::test_the_fill_pays_slippage, ::test_slippage_off_the_grid_is_rounded_against_the_trader; TestLossPerLot::test_a_long_with_slippage_and_per_side_commission, ::test_a_short_with_slippage_and_per_side_commission, ::test_a_round_turn_is_counted_once, ::test_a_percentage_is_charged_at_each_fills_price.
+      test_stop_wiring.py: test_the_overrun_is_exactly_zero_when_the_estimate_comes_true x2.
+      test_sizer_vs_hand_figures.py: lot [L3], lot [L4], run [long-stop], run [short-stop].
+      test_sizer_vs_hand_figures.py: test_the_fixture_can_catch_each_sizer_bug (first failing check: L3 rounding down and to nearest agree).
+    - **P4: 19 -> 19** (unchanged):
+      test_position_book.py: TestConsume::test_the_consumed_target_is_not_sized_again, ::test_identical_means_direction_and_stop_not_size, ::test_consumed_with_lots_still_held_means_no_new_orders; TestRejectedMoveThenStopOut::test_the_stop_out_consumes_the_rejected_target_too.
+      test_stop_wiring.py: test_one_stop_closes_every_ticket_and_consumes_the_target x2; test_the_consumed_target_is_noted_and_a_changed_stop_re_enters x2; test_a_rollover_while_held_is_charged x2; test_no_rollover_is_charged_at_the_close_of_the_bar_that_stopped_it x2; test_a_rollover_inside_a_bar_without_a_stop_is_charged_as_usual x2; test_a_rejected_entry_consumes_its_target x2; test_a_stop_out_after_a_rejected_move_consumes_both_targets x2.
+      test_sizer_wiring.py: test_a_long_stop_crossed_on_the_fill_bar_is_executed_on_that_bar.
+    - **P5: 6 -> 6** (unchanged):
+      test_position_book.py: TestAssess::test_a_long_stop_raised_is_tightened, ::test_a_short_stop_lowered_is_tightened.
+      test_stop_wiring.py: test_a_stop_only_change_tightens_or_reduces_but_never_increases x2; test_a_rejected_stop_move_keeps_the_old_stop_and_is_retried x2.
+    - **P6: 1 -> 1** (unchanged):
+      test_sizer_wiring.py: test_a_long_stop_crossed_on_the_fill_bar_is_executed_on_that_bar.
+    - **P7: 2 -> 2** (unchanged (the four runs fire no stop, so the step order does not matter to them)):
+      test_stop_wiring.py: test_no_rollover_is_charged_at_the_close_of_the_bar_that_stopped_it x2.
+    - **P8: 7 -> 7** (unchanged):
+      test_sim_stops.py: TestEntryWithItsStopAlreadyReached::test_a_long_whose_stop_is_at_or_above_the_bid_open_is_rejected, ::test_a_short_is_judged_on_the_ask_not_the_bid; TestNettingStops::test_a_rejected_add_leaves_the_held_lots_and_their_stop.
+      test_stop_wiring.py: test_a_rejected_flip_leaves_both_modes_flat x2; test_a_rejected_entry_consumes_its_target x2.
+    - **P9: 2 -> 2** (unchanged):
+      test_stop_costs.py: TestShortStop::test_the_gap_test_reads_the_ask_at_the_open, ::test_a_gap_fills_at_the_ask_open_not_the_bid_open.
+    - **P10: 8 -> 8** (unchanged):
+      test_sim_stops.py: TestTwoInstruments::test_a_eurusd_bar_stops_eurusd_and_never_gold x2, ::test_a_stop_move_is_judged_on_its_own_symbols_last_bar x2.
+      test_stop_wiring.py: test_one_symbols_bar_never_triggers_another_symbols_stop x2; test_a_pending_close_is_not_an_opening_order x2.
+    - **P11: 8 -> 12** (+4: L3 and L4 change lots, so both lot tests and both runs fail):
+      test_stop_costs.py: TestLossPerLot::test_a_long_with_slippage_and_per_side_commission, ::test_a_short_with_slippage_and_per_side_commission, ::test_a_round_turn_is_counted_once, ::test_a_percentage_is_charged_at_each_fills_price, ::test_it_uses_the_deciding_bars_close_not_its_open.
+      test_stop_wiring.py: test_the_overrun_is_exactly_zero_when_the_estimate_comes_true x2.
+      test_sizer_vs_hand_figures.py: lot [L3], lot [L4], run [long-stop], run [short-stop].
+      test_sizer_vs_hand_figures.py: test_the_fixture_can_catch_each_sizer_bug.
+    - **P12: 6 -> 10** (+4: L3 and L4 change lots, so both lot tests and both runs fail):
+      test_stop_costs.py: TestLossPerLot::test_a_long_with_slippage_and_per_side_commission, ::test_a_short_with_slippage_and_per_side_commission, ::test_a_round_turn_is_counted_once, ::test_a_percentage_is_charged_at_each_fills_price, ::test_it_uses_the_deciding_bars_close_not_its_open.
+      test_sizer_vs_hand_figures.py: lot [L3], lot [L4], run [long-stop], run [short-stop].
+      test_sizer_vs_hand_figures.py: test_the_fixture_can_catch_each_sizer_bug.
 - **Orchestrator note (case 8):** a stop change while the symbol's opening order is still
   unfilled is refused with `PlanError`; decide there whether to wait.
 

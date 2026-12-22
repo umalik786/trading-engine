@@ -53,11 +53,13 @@ which is what §5.3 startup reconciliation is for.
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Literal
 
-from engine.brokers.base import AccountState, BrokerOrderRef
+from engine.brokers.base import AccountState, BrokerOrderRef, Rejection
 from engine.core.portfolio import Portfolio, Position
 from engine.core.types import Bar, Fill, Order, PositionMode
 from engine.costs.base import CostModel
+from engine.costs.stop_rules import reached_at
 
 
 class SimRejectionError(RuntimeError):
@@ -87,6 +89,10 @@ class SimBroker:
         self._pending: dict[str, Order] = {}
         self._known_client_order_ids: set[str] = set()
         self._fills: list[Fill] = []
+        # PC.3: what the venue refused for market reasons, in order, and each
+        # symbol's latest bar -- the "current price" a stop move is judged on.
+        self._rejections: list[Rejection] = []
+        self._last_bar: dict[str, Bar] = {}
 
     def submit(self, order: Order) -> BrokerOrderRef:
         """Queue `order` to fill on the next bar for its symbol.
@@ -99,12 +105,6 @@ class SimBroker:
         position. The id stays known after the order has filled, so a
         late retry cannot re-open it either.
         """
-        if order.stop_loss is not None:
-            raise NotImplementedError(
-                f"{order.symbol}: an order carrying a stop loss ({order.stop_loss}); stop "
-                "execution is PC.3, not built yet. Accepting the stop and ignoring it would "
-                "run straight through it"
-            )
         if order.client_order_id not in self._known_client_order_ids:
             self._known_client_order_ids.add(order.client_order_id)
             self._pending[order.client_order_id] = order
@@ -136,9 +136,13 @@ class SimBroker:
         reads direction from that sign, so a live adapter must sign its
         fills the same way.
         """
+        self._last_bar[bar.symbol] = bar
         due = [order for order in self._pending.values() if order.symbol == bar.symbol]
         fills: list[Fill] = []
         for order in due:
+            if self._entry_stop_already_reached(order, bar):
+                del self._pending[order.client_order_id]
+                continue
             ticket = self._ticket_for(order)
             fill_price = self._cost_model.fill_price(order, bar, None)
             fill = Fill(
@@ -153,9 +157,117 @@ class SimBroker:
             )
             del self._pending[order.client_order_id]
             self._portfolio.apply_fill(fill)
+            if order.stop_loss is not None:
+                # Attached when the position opens, as MT5 attaches `sl`.
+                # Under netting it becomes the position's one stop.
+                self._portfolio.set_stop(ticket, order.stop_loss)
             fills.append(fill)
         self._fills.extend(fills)
         return fills
+
+    def _entry_stop_already_reached(self, order: Order, bar: Bar) -> bool:
+        """Decision B (2026-12-22, UNVERIFIED against the venue): an opening
+        order whose stop is already reached at the price it would fill at is
+        rejected, as MT5 rejects an invalid stop -- recorded, not raised."""
+        if order.stop_loss is None or self._opening_quantity(order) == 0:
+            return False
+        held: Literal["long", "short"] = "long" if order.side == "buy" else "short"
+        if not reached_at(self._cost_model, held, bar, bar.open, order.stop_loss):
+            return False
+        self._rejections.append(
+            Rejection(
+                ts=bar.ts_open,
+                symbol=order.symbol,
+                kind="entry_stop_reached",
+                reason=(
+                    f"{held} entry with stop {order.stop_loss} would fill with the stop "
+                    f"already reached at the open of {bar.ts_open.isoformat()}"
+                ),
+                client_order_id=order.client_order_id,
+                stop_loss=order.stop_loss,
+            )
+        )
+        return True
+
+    def execute_stops(self, bar: Bar) -> list[Fill]:
+        """Execute every stop of `bar.symbol`'s positions that `bar` reaches
+        (spec §2.7, PC.3), AFTER the bar's fills, so a position opened at
+        this open can be stopped on this bar. Only `bar.symbol`: a bar for
+        one symbol never touches another's stop. Each ticket closes in full
+        as its own fill, oldest first, at `CostModel.stop_fill_price`, with
+        the commission of a close (opening quantity 0), trigger "stop_loss",
+        stamped with the bar's open (exact for a gap, an approximation
+        inside the bar)."""
+        self._last_bar[bar.symbol] = bar
+        fills: list[Fill] = []
+        for position in self._portfolio.tickets(bar.symbol):
+            if position.stop_loss is None:
+                continue
+            held: Literal["long", "short"] = "long" if position.quantity > 0 else "short"
+            price = self._cost_model.stop_fill_price(held, bar, position.stop_loss)
+            if price is None:
+                continue
+            stamp = bar.ts_open.isoformat()
+            close = Order(
+                client_order_id=f"stop:{position.ticket}:{stamp}",
+                symbol=position.symbol,
+                side="sell" if held == "long" else "buy",
+                quantity=abs(position.quantity),
+                order_type="market",
+                limit_price=None,
+                stop_price=None,
+                intent_id=f"stop:{position.ticket}",
+                closes_ticket=position.ticket if self._position_mode == "hedging" else None,
+            )
+            fill = Fill(
+                order_id=f"sim-{close.client_order_id}",
+                client_order_id=close.client_order_id,
+                symbol=position.symbol,
+                quantity=-position.quantity,
+                price=price,
+                fees=self._cost_model.fees(close, price, Decimal(0)),
+                ts=bar.ts_open,
+                ticket=position.ticket,
+                trigger="stop_loss",
+            )
+            self._portfolio.apply_fill(fill)
+            fills.append(fill)
+        self._fills.extend(fills)
+        return fills
+
+    def modify_stop(self, ticket: str, stop_loss: Decimal) -> None:
+        """Move one open position's stop (spec §2.7). Judged against the
+        position's OWN symbol's latest bar close, at the executable price
+        that would close it: a long's stop at or above that bid, or a
+        short's at or below that ask, would be hit at once, and MT5 rejects
+        such a modify (case 4, UNVERIFIED) -- recorded, the old stop kept.
+        A ticket that is not open is an engine bug, raised."""
+        position = self._portfolio.positions().get(ticket)
+        if position is None:
+            raise SimRejectionError(f"cannot move the stop of ticket {ticket}: it is not open")
+        held: Literal["long", "short"] = "long" if position.quantity > 0 else "short"
+        bar = self._last_bar.get(position.symbol)
+        if bar is not None and reached_at(self._cost_model, held, bar, bar.close, stop_loss):
+            self._rejections.append(
+                Rejection(
+                    ts=bar.ts_close,
+                    symbol=position.symbol,
+                    kind="stop_change_beyond_price",
+                    reason=(
+                        f"{held} ticket {ticket}: stop {stop_loss} is already reached at the "
+                        f"close of {bar.ts_open.isoformat()}; the stop "
+                        f"{position.stop_loss} stays in force"
+                    ),
+                    ticket=ticket,
+                    stop_loss=stop_loss,
+                )
+            )
+            return
+        self._portfolio.set_stop(ticket, stop_loss)
+
+    def rejections(self) -> list[Rejection]:
+        """Everything the venue refused for market reasons, in order (PC.3)."""
+        return list(self._rejections)
 
     @property
     def position_mode(self) -> PositionMode:

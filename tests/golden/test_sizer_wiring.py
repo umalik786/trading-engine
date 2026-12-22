@@ -21,7 +21,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from harness import NoBarForTargetError, StopNotExecutedError, run_backtest
+from harness import NoBarForTargetError, run_backtest
 
 from engine.core.instruments import InstrumentSpec
 from engine.core.portfolio import PortfolioView
@@ -74,6 +74,9 @@ class AskCostModel(ZeroCostModel):
     """Zero costs, except that a buy happens at the ask (bid + spread), so a
     short's stop can be shown to be checked against the ask."""
 
+    def __init__(self) -> None:
+        super().__init__(contract_sizes=SIZES)  # PC.3: the loss per lot needs them
+
     def executable_price(self, side, bar, reference_price):
         return reference_price + bar.spread if side == "buy" else reference_price
 
@@ -95,20 +98,37 @@ def _long_with_stop(stop="1980"):
     return AlwaysLong(GOLD, weight=Decimal(1), stop_price=Decimal(stop))
 
 
-# --- the stop guard (decision D) ----------------------------------------------
+# --- stops are executed (PC.3; the 3c.3 guard, decision D, is retired) ---------
+#
+# Weight +1, stop 1980, zero costs: the loss per lot is (2000 - 1980) x 100 =
+# 2,000.00, so 0.01 x 100,000 / 2,000 = 0.50 lots, filled at 2000.
 
 
-def test_a_long_stop_crossed_after_entry_stops_the_run() -> None:
+def _stops(result) -> list[tuple]:
+    return [(f.quantity, f.price, f.trigger) for f in result.fills]
+
+
+def test_a_long_stop_crossed_after_entry_is_executed() -> None:
+    # Bar 2's low reaches 1980 from an open at 2000: stopped at 1980, not a gap.
+    # (2000 - 1980) x 0.50 x 100 = 1,000.00 lost.
     bars = [_bar(0), _bar(1), _bar(2, low="1979.99")]
-    with pytest.raises(StopNotExecutedError, match="stop execution is not built"):
-        _run(bars, _long_with_stop())
+    result = _run(bars, _long_with_stop())
+    assert _stops(result) == [
+        (Decimal("0.50"), Decimal("2000"), "order"),
+        (Decimal("-0.50"), Decimal("1980"), "stop_loss"),
+    ]
+    assert result.total_pnl == Decimal("-1000.00")
 
 
-def test_a_long_stop_crossed_on_the_fill_bar_stops_the_run() -> None:
+def test_a_long_stop_crossed_on_the_fill_bar_is_executed_on_that_bar() -> None:
     # The order fills at bar 1's open; the position is live for the rest of it.
     bars = [_bar(0), _bar(1, low="1980.00"), _bar(2)]
-    with pytest.raises(StopNotExecutedError):
-        _run(bars, _long_with_stop())
+    result = _run(bars, _long_with_stop())
+    assert _stops(result) == [
+        (Decimal("0.50"), Decimal("2000"), "order"),
+        (Decimal("-0.50"), Decimal("1980"), "stop_loss"),
+    ]
+    assert result.fills[1].ts == bars[1].ts_open
 
 
 def test_a_stop_not_reached_lets_the_run_finish() -> None:
@@ -123,15 +143,22 @@ def test_a_cross_on_the_deciding_bar_itself_does_not_count() -> None:
     _run(bars, _long_with_stop())
 
 
-def test_a_short_stop_is_checked_against_the_ask() -> None:
+def test_a_short_stop_is_executed_on_the_ask() -> None:
     # Bid high 2019.90 is below the 2020 stop; the ask, 2019.90 + 0.20 =
     # 2020.10, is above it -- and a short is closed by buying at the ask.
+    # Filled at the stop itself, 2020: it is already an ask price.
+    # Sizing: a sell at the bid close 2000, stopped at 2020: 2,000.00 per lot
+    # -> 0.50 lots. (2020 - 2000) x 0.50 x 100 = 1,000.00 lost.
     strategy = AlwaysShort(GOLD, weight=Decimal(1), stop_price=Decimal("2020"))
     bars = [_bar(0), _bar(1), _bar(2, high="2019.90", spread="0.20")]
-    with pytest.raises(StopNotExecutedError):
-        _run(bars, strategy, cost_model=AskCostModel())
+    result = _run(bars, strategy, cost_model=AskCostModel())
+    assert _stops(result) == [
+        (Decimal("-0.50"), Decimal("2000"), "order"),
+        (Decimal("0.50"), Decimal("2020"), "stop_loss"),
+    ]
+    assert result.total_pnl == Decimal("-1000.00")
     calm = [_bar(0), _bar(1), _bar(2, high="2019.70", spread="0.20")]
-    _run(calm, strategy, cost_model=AskCostModel())
+    assert [f.trigger for f in _run(calm, strategy, cost_model=AskCostModel()).fills] == ["order"]
 
 
 def test_a_stop_target_sized_to_zero_holds_nothing_to_stop() -> None:

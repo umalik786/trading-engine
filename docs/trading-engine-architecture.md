@@ -302,7 +302,7 @@ class Broker(Protocol):
 
 *Amended 2026-11-25 (position conventions, v3.12).* **The broker executes stops.** A stop loss is attached to the position when it opens (`Order.stop_loss`) and lives at the venue, as it does on MT5's server; the engine never watches prices to close a position itself. `SimBroker` executes it each bar after that bar's fills, at the price `CostModel.stop_fill_price` gives (§2.8), and reports it as a fill with `trigger="stop_loss"`. The same strategy, sizer and position book therefore run unchanged in both wirings. `SimBroker` behaves as the configured position mode does: on a hedging simulation an opposite order that names no ticket opens an opposite position, exactly as MT5 would, so an engine that forgets to name tickets shows up as a broken invariant (§2.10) rather than being netted for it.
 
-*Amended 2026-12-22 (operator decision B, v3.13).* **An entry whose stop is already on the wrong side is rejected.** If, at the price the opening order would fill at, its `stop_loss` is already reached (a long's stop at or above the bid, a short's at or below the ask), `SimBroker` rejects the order as MT5 rejects a position opened with an invalid stop: no fill, no position. The rejection is logged as fully as a fill, and the target that produced the order counts as **consumed**, exactly as after a stop-out (§2.10). **UNVERIFIED against the venue:** that MT5 rejects rather than opens and immediately stops out, and which price it compares the stop with, have not been checked on FTMO.
+*Amended 2026-12-22 (operator decision B, v3.13).* **An entry whose stop is already on the wrong side is rejected.** If, at the price the opening order would fill at, its `stop_loss` is already reached (a long's stop at or above the bid, a short's at or below the ask), `SimBroker` rejects the order as MT5 rejects a position opened with an invalid stop: no fill, no position. The rejection is logged as fully as a fill, and the target that produced the order counts as **consumed**, as after a stop-out (§2.10), but with its own note, `entry_rejected`; `stopped_out` is kept for real stop-outs. **UNVERIFIED against the venue:** that MT5 rejects rather than opens and immediately stops out, and which price it compares the stop with, have not been checked on FTMO.
 
 ### 2.8 Cost model
 
@@ -358,22 +358,25 @@ class CostModel(Protocol):
         understatement that remains favours SHORTS (their trigger and gap
         tests read the ask). The fill's timestamp is the bar's open: exact
         for a gap, an approximation inside the bar, where the true time is
-        unknown.
-
-        v3.12 text follows. None if `bar` does not reach the stop. A long's stop is
-        reached when the bid's low <= stop, a short's when the ask's high
-        >= stop (MT5 triggers on bid and ask respectively). The fill is the
-        stop, or the bar's open if the bar opens beyond it (a gap), then
-        slippage against the trader and the price grid rounded against the
-        trader. The gap rule is UNVERIFIED against the venue (docs/state.md)."""
+        unknown. None if `bar` does not reach the stop. MT5 triggers a long's
+        stop on the bid and a short's on the ask. The gap rule is UNVERIFIED
+        against the venue (docs/state.md). (The superseded v3.12 text, which
+        filled every gap at "the bar's open", was deleted 2026-12-22.)"""
 
     def loss_per_lot_at_stop(
         self, direction: Literal["long", "short"], bar: Bar, stop: Decimal
-    ) -> Decimal:
-        """v3.12. Money lost by one lot entered at `bar`'s close and stopped
-        at `stop`, estimated on `bar`: the entry fill (spread, slippage, grid)
-        and the stop fill priced by the same rules as `fill_price` and
-        `stop_fill_price`, plus both commissions. Used by the sizer (§2.5)."""
+    ) -> Optional[Decimal]:
+        """v3.12, amended v3.13. Money lost by one lot entered at `bar`'s close
+        and stopped at `stop`, estimated on `bar`: the entry fill (spread,
+        slippage, grid) and the stop fill priced by the same rules as
+        `fill_price` and `stop_fill_price` (no gap), plus both commissions.
+        Used by the sizer (§2.5).
+
+        v3.13 (operator, 2026-12-22): None when the stop is already reached
+        at `bar`'s close (a long's executable sell price <= stop, a short's
+        ask >= stop). An entry there would be rejected (decision B), so there
+        is nothing to size: the engine sizes it to zero with a
+        `stop_beyond_entry` note and does NOT consume the target (case 5)."""
 
     def financing(
         self, position: Position, window_start: datetime, window_end: datetime
@@ -458,13 +461,18 @@ class PositionBook(Protocol):
 *Amended 2026-12-22 (operator, v3.13; phase PC.3).*
 - **Identical, for a consumed target, means symbol, direction and stop** — not weight: the same stop at another weight stays consumed. Any target with a different direction or stop, a flat one included, clears the consumption.
 - **Consumed with lots still held** (a rejected add, decision B): no new orders for that target; the held lots are NOT closed.
+- **A bar for one symbol never triggers, fills or moves another symbol's stop.**
 - **Estimated entry already beyond the stop at sizing time** (the deciding bar's executable entry price on the wrong side of the stop): sized to zero with a note, and NOT consumed — no order was sent, so it is sized again on the next bar.
-- **A stop change the venue rejects** (a tightened stop already beyond the current price; MT5 rejects such a modify, UNVERIFIED): logged, the old stop stays in force, and the rejected stop is NOT recorded as the target's stop, so restating the target retries the change.
+- **A stop change the venue rejects** (a tightened stop, or a stop added to a held position, already beyond the current price; MT5 rejects such a modify, UNVERIFIED): logged with a `stop_rejected` note, the old stop stays in force, and the rejected stop is NOT recorded as the target's stop, so restating the target retries the change, and it succeeds once price allows. **A target whose stop move is rejected orders nothing that bar**: no increase, no reduction; the position is never closed because of it.
+- **Quantity targets** (operator, 2026-12-22): a changed stop moves every open ticket's stop when the decision is made, whether or not the lots also change; the quantity still sets the lots, so it may increase. Removing the stop is refused, as for weights.
+- **Notes:** `stopped_out` for an identical target after a real stop-out; `entry_rejected` for one after a decision-B rejection; `stop_beyond_entry` for case 5; `stop_rejected` for a rejected stop move.
 - **A stop added to a position that had none:** attached to every ticket, then re-sized, only ever reducing. **Removing a stop** from a position that has one is refused for now.
 - **A netting flip into a target with a stop is two orders, close then open**, so that a decision-B rejection of the opening order leaves the account flat under either mode, as it does under hedging.
 - **A rollover strictly inside a bar in which a stop fired** cannot be ordered against the stop, so the run is refused. (Never on M15 bars.)
 - **Overrun** = actual loss minus the loss the ticket was sized for, swap excluded (reported separately). A ticket whose stop was moved after entry is FLAGGED, so it can be left out of fill-quality figures. A ticket sized without a risk budget (no stop at sizing) has NO overrun — absent, not zero.
-- **A stop change while an opening order for the symbol is still unfilled** is refused (`PlanError`), as a reduction into unfilled lots is (PC.1); the orchestrator design decides whether to wait.
+- **A stop change while an opening order for the symbol is still unfilled** is refused (`PlanError`), as a reduction into unfilled lots is (PC.1); the orchestrator design decides whether to wait. *Amended 2026-12-22 (operator, fix 2):* the same under **netting** as under hedging -- adding or changing a stop, or changing direction (a flat target included), while an opening order for the symbol is unfilled raises `PlanError`, whether or not that order carries a stop. An unfilled order OPENS under netting if the book is flat, it is in the held direction, or it goes through zero; a pending close is not an opening order.
+- **Case 5 on a flip** (operator, fix 1): when the new target's stop is already reached at the deciding close, the held position is closed, the new one is NOT opened, a `stop_beyond_entry` note is written, and the target is NOT consumed (it is sized again next bar).
+- **A rejected stop move, then the old stop hit** (operator decision 3, 2026-12-22): the stop-out consumes BOTH the old target and the rejected one. A target with any other stop or direction still clears the consumption. A rejected move is forgotten once a target is applied.
 
 ---
 

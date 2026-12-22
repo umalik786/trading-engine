@@ -335,6 +335,9 @@ netting flip; store not reloaded on restart).
       test_sizer_vs_hand_figures.py: test_the_fixture_can_catch_each_sizer_bug.
 - **Orchestrator note (case 8):** a stop change while the symbol's opening order is still
   unfilled is refused with `PlanError`; decide there whether to wait.
+  **Also (operator, 2026-12-22): a target to go FLAT while an opening order is unfilled
+  currently raises `PlanError`. Live, reducing exposure must never be refused; decide
+  there whether to cancel the unfilled order or wait for its fill.**
 
 **PC.1/PC.2 held breaks, RUN 2026-12-22 against the predictions written above** (hardened
 runner: one anchor replaced once, no bytecode, caches cleared, full suite, file restored
@@ -366,6 +369,35 @@ Causes, all understood:
 Before running, re-checked predictions were written to a scratch file (B1 11, B2 6, B4 12,
 the rest unchanged): B1 and B4 matched them exactly as sets of tests; B2 missed even the
 re-checked one by the client-id test. Recorded as a record of misses, not as a pass.
+
+**PC.3 held breaks RUN 2026-12-22** (after WIP commit cb01cb9; hardened runner: one anchor
+replaced once, no bytecode, caches cleared, full suite, failing tests compared BY NAME with
+the latest prediction, file restored and SHA-256 checked -- every restore identical).
+**All twelve EXACT by name:** P1 13/13, P2 9/9, P3 16/16, P4 19/19, P5 6/6, P6 1/1, P7 2/2,
+P8 7/7, P9 2/2, P10 8/8, P11 12/12, P12 10/10. Suite after: 860 passed, 0 failed, 0
+skipped; tree clean.
+**NOT marked complete (operator's condition, step 5):** five tests for the fixes were never
+seen failing before the fixes were built -- they passed against the pre-fix code, as
+reported at the time: `test_adding_a_stop_while_an_opening_order_is_unfilled_is_refused
+[hedging]`, `test_changing_a_stop_while_an_opening_order_is_unfilled_is_refused[hedging]`
+and `[netting]`, `test_a_pending_close_is_not_an_opening_order[hedging]` and `[netting]`.
+(The last two were seen failing since, under break P10; the other three have not failed
+under any break.) Awaiting the operator.
+
+**P13 -- `PositionBook.opening_pending` always returns False. ADDED after P1-P12 (operator,
+2026-12-22) because step 5 found tests for the fixes never seen failing.** Prediction
+written from the code BEFORE the run, full suite, "x2" = both modes: **10** --
+tests/unit/test_position_book.py: TestOpeningPending::test_netting_from_flat_an_order_opens,
+::test_netting_an_add_in_the_held_direction_opens, ::test_netting_an_order_through_zero_opens,
+::test_hedging_an_order_naming_no_ticket_opens; tests/golden/test_stop_wiring.py:
+test_adding_a_stop_while_an_opening_order_is_unfilled_is_refused x2,
+test_changing_direction_while_an_opening_order_is_unfilled_is_refused x2 (hedging: the
+planner's "no ticket yet" PlanError, not the refusal's "unfilled"), and
+test_changing_a_stop_while_an_opening_order_is_unfilled_is_refused x2. Still passing: the
+three TestOpeningPending cases that expect False; TestAssess and
+TestDirectionChangeWhileOpeningPending (they pass the flag to `assess` directly);
+test_a_pending_close_is_not_an_opening_order x2 (a close was never opening); every other
+run (identical targets restated, so no stop or direction change meets an unfilled order).
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

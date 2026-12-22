@@ -21,13 +21,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from engine.core.portfolio import PortfolioView
 from engine.core.positions import PositionBook
 from engine.core.stop_accounts import StopAccounts
 from engine.core.types import PositionMode
-from engine.persistence.state_store import Record
+from engine.persistence.state_store import CorruptStoreError, Record
 
 ENGINE_CHANGE = "engine_change"
 VENUE_EVENT = "venue_event"
@@ -49,19 +49,37 @@ def venue_event(
     }
 
 
+class Rebuilt(NamedTuple):
+    book: PositionBook
+    accounts: StopAccounts
+    cursor: int  # the last venue event applied; 0 if none
+
+
 def rebuild(
     records: Iterable[Record],
     *,
     portfolio: PortfolioView,
     position_mode: PositionMode,
     contract_sizes: Mapping[str, Decimal],
-) -> tuple[PositionBook, StopAccounts]:
-    """A book and stop accounts as the records leave them, built fresh."""
+) -> Rebuilt:
+    """A book and stop accounts as the records leave them, built fresh, and
+    the last venue cursor. Each venue event's cursor must be exactly one more
+    than the last, starting at 1 (operator, 2026-12-22): a repeat would apply
+    an event twice, a gap would skip one, and a step back means the records
+    are out of order -- each halts."""
     book = PositionBook(portfolio, position_mode)
     accounts = StopAccounts(contract_sizes)
+    cursor = 0
     for record in records:
         if record.type not in (ENGINE_CHANGE, VENUE_EVENT):
             raise ValueError(f"record {record.seq}: unknown record type {record.type!r}")
+        if record.type == VENUE_EVENT:
+            if record.data["cursor"] != cursor + 1:
+                raise CorruptStoreError(
+                    f"record {record.seq}: venue cursor {record.data['cursor']} after "
+                    f"{cursor}; each venue event must be exactly the next one"
+                )
+            cursor = record.data["cursor"]
         for effect in record.data["effects"]:
             op = str(effect.get("op", ""))
             if op.startswith("book."):
@@ -70,4 +88,4 @@ def rebuild(
                 accounts.apply_effect(effect)
             else:
                 raise ValueError(f"record {record.seq}: unknown effect {op!r}")
-    return book, accounts
+    return Rebuilt(book, accounts, cursor)

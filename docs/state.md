@@ -519,6 +519,45 @@ links; it runs on Linux CI). No existing expected value changed.
   - **R19 writing continues after a failed write or sync** (`append` ignores the failure):
     3 -- tests/unit/test_state_store.py: TestFailedWrites, all three.
 
+**PC.4b review changes (operator, 2026-12-22), tests first and shown failing (44 failed
+before the build), then built: 978 passed, 0 failed, 1 skipped.**
+1. **Venue cursor:** `rebuild` halts if a venue event's cursor is not exactly one more
+   than the last, starting at 1 (repeat, gap, step back, not starting at 1 -- tested), and
+   returns the last cursor (`Rebuilt(book, accounts, cursor)`; 0 with no venue event).
+2. **Run identity:** the manifest records EVERY config file the run uses as (name,
+   SHA-256), sorted, refusing two files of one name; and the private strategy package's
+   name, commit and dirty flag, an explicit "none", "none", False without one. Changing,
+   adding, removing or renaming any changes `identity_hash`. `build_manifest` takes
+   `config_paths` and a required `strategy_repo` (None stated, never defaulted).
+3. **Operator decision:** `persistence/run_store.store_for_run(manifest, ...)` is the one way
+   a run gets its store: a FILE store is refused (`DirtyCodeError`) when the engine or the
+   strategy package has uncommitted changes, to start or to resume; the memory store is
+   allowed. Low-level tests may still create stores directly.
+4. **A failed sync can leave the record on disk** (the write succeeded, only the sync
+   failed): a reopened store can hold a record whose write was reported as failed. Tested
+   (it passed before the change: it documents the behaviour). **For PC.4c: an intent found
+   this way counts as saved but not sent.**
+5. A failed create now closes the file handle it opened, and the lock.
+Expectations changed, all forced by the new manifest shape or rebuild's return: test_manifest
+`test_commit_hash_and_clean_tree` (asserts `config_files`, not one `config_hash`),
+`test_dirty_tree_is_flagged` and `test_naive_data_range_start_rejected` (the new
+arguments and fields), the `_manifest` helper and the identity test's cases; four rebuild
+calls in tests/unit/test_engine_records.py unpack three values. One match pattern widened: a closed handle reads "handle
+is invalid" on Windows, "Bad file descriptor" on Linux.
+
+**Records PC.4c still has to add** (operator, 2026-12-22): intents with their actions (stop
+moves, then orders) and each action's status; the target last applied per symbol; the
+engine watermark, (symbol, close time); notes; skipped bars (a bar died in, skipped because
+a newer bar had closed).
+
+**Break predictions, PC.4b review:** **R20 the cursor check removed** (`rebuild` accepts any
+cursor): 4 -- tests/unit/test_engine_records.py: TestVenueCursor::test_a_cursor_out_of_step_halts [not-starting-at-1],
+[repeat], [gap], [backwards]. **Rechecked against the new tests** (originals above stand):
+**R6: 32 -> 33**, + tests/unit/test_state_store.py: TestFailedWrites::test_after_a_failed_sync_the_record_may_still_be_
+on_disk (its store holds a Decimal). R5, R7, R8, R9, R11, R15, R18, R19: unchanged -- the
+new run-store, cursor, manifest and failed-create tests store no Decimal, never contend for
+the lock, never append after a failure, end every file with LF and change no byte.
+
 **For PC.4c (operator, 2026-12-22; spec §5.3 v3.14):** a bar the engine died in the middle
 of is finished on restart only if no newer bar, of any symbol, has closed since; otherwise
 it is skipped and recorded; saved intents from it still follow the saved-order rules.

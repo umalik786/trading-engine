@@ -45,15 +45,16 @@ class TestManifest:
 
         manifest = build_manifest(
             repo_root=tmp_path,
-            config_path=config_path,
+            config_paths=[config_path],
             data_range_start=datetime(2020, 1, 1, tzinfo=UTC),
             data_range_end=datetime(2024, 1, 1, tzinfo=UTC),
             seed=42,
+            strategy_repo=None,
         )
 
         assert manifest.commit_hash == expected_hash
         assert manifest.working_tree_dirty is False
-        assert manifest.config_hash == hash_config_file(config_path)
+        assert manifest.config_files == (("config.yaml", hash_config_file(config_path)),)
         assert manifest.seed == 42
         assert manifest.run_started_at.tzinfo is not None
 
@@ -73,10 +74,11 @@ class TestManifest:
 
         manifest = build_manifest(
             repo_root=tmp_path,
-            config_path=config_path,
+            config_paths=[config_path],
             data_range_start=datetime(2020, 1, 1, tzinfo=UTC),
             data_range_end=datetime(2024, 1, 1, tzinfo=UTC),
             seed=7,
+            strategy_repo=None,
         )
 
         assert manifest.working_tree_dirty is True
@@ -87,7 +89,10 @@ class TestManifest:
             RunManifest(
                 commit_hash="abc123",
                 working_tree_dirty=False,
-                config_hash="deadbeef",
+                config_files=(("config.yaml", "deadbeef"),),
+                strategy_name="none",
+                strategy_commit="none",
+                strategy_dirty=False,
                 data_range_start=datetime(2020, 1, 1),  # noqa: DTZ001 -- naivety is what's under test
                 data_range_end=datetime(2024, 1, 1, tzinfo=UTC),
                 seed=1,
@@ -99,7 +104,10 @@ def _manifest(**changes) -> RunManifest:
     fields = {
         "commit_hash": "c" * 40,
         "working_tree_dirty": False,
-        "config_hash": "f" * 64,
+        "config_files": (("costs.yaml", "f" * 64), ("venue.yaml", "1" * 64)),
+        "strategy_name": "private",
+        "strategy_commit": "a" * 40,
+        "strategy_dirty": False,
         "data_range_start": datetime(2025, 1, 1, tzinfo=UTC),
         "data_range_end": datetime(2025, 2, 1, tzinfo=UTC),
         "seed": 7,
@@ -123,12 +131,37 @@ class TestIdentityHash:
         [
             {"commit_hash": "d" * 40},
             {"working_tree_dirty": True},
-            {"config_hash": "e" * 64},
+            {"config_files": (("costs.yaml", "e" * 64), ("venue.yaml", "1" * 64))},
+            {"config_files": (("costs.yaml", "f" * 64),)},
+            {
+                "config_files": (
+                    ("costs.yaml", "f" * 64),
+                    ("venue.yaml", "1" * 64),
+                    ("x.yaml", "2" * 64),
+                )
+            },
+            {"config_files": (("other.yaml", "f" * 64), ("venue.yaml", "1" * 64))},
+            {"strategy_commit": "b" * 40},
+            {"strategy_dirty": True},
+            {"strategy_name": "none", "strategy_commit": "none"},
             {"data_range_start": datetime(2025, 1, 2, tzinfo=UTC)},
             {"data_range_end": datetime(2025, 2, 2, tzinfo=UTC)},
             {"seed": 8},
         ],
-        ids=["commit", "dirty", "config", "start", "end", "seed"],
+        ids=[
+            "commit",
+            "dirty",
+            "config-changed",
+            "config-removed",
+            "config-added",
+            "config-renamed",
+            "start",
+            "end",
+            "seed",
+            "strategy-commit",
+            "strategy-dirty",
+            "no-strategy",
+        ],
     )
     def test_every_identity_field_changes_it(self, change: dict) -> None:
         assert identity_hash(_manifest(**change)) != identity_hash(_manifest())
@@ -137,3 +170,68 @@ class TestIdentityHash:
         digest = identity_hash(_manifest())
         assert len(digest) == 64
         int(digest, 16)
+
+
+class TestEveryConfigAndTheStrategy:
+    """Operator, 2026-12-22: the identity covers EVERY config file the run
+    uses, by name and content, and the private strategy package's commit and
+    dirty flag -- an explicit "none" when there is no private strategy."""
+
+    def _repo(self, root: Path) -> Path:
+        root.mkdir()
+        _init_git_repo(root)
+        (root / "tracked.txt").write_text("v1", encoding="utf-8")
+        _commit_all(root, "initial")
+        return root
+
+    def _build(self, repo: Path, configs: list[Path], strategy: Path | None) -> RunManifest:
+        return build_manifest(
+            repo_root=repo,
+            config_paths=configs,
+            data_range_start=datetime(2020, 1, 1, tzinfo=UTC),
+            data_range_end=datetime(2024, 1, 1, tzinfo=UTC),
+            seed=1,
+            strategy_repo=strategy,
+        )
+
+    def test_every_config_file_is_recorded_by_name_and_content(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path / "engine")
+        a, b = tmp_path / "venue.yaml", tmp_path / "costs.yaml"
+        a.write_text("position_mode: hedging\n", encoding="utf-8")
+        b.write_text("profile: x\n", encoding="utf-8")
+        manifest = self._build(repo, [a, b], None)
+        assert manifest.config_files == (
+            ("costs.yaml", hash_config_file(b)),
+            ("venue.yaml", hash_config_file(a)),
+        )
+
+    def test_two_config_files_with_one_name_are_refused(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path / "engine")
+        (tmp_path / "x").mkdir()
+        (tmp_path / "y").mkdir()
+        first, second = tmp_path / "x" / "c.yaml", tmp_path / "y" / "c.yaml"
+        first.write_text("a", encoding="utf-8")
+        second.write_text("b", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"c.yaml"):
+            self._build(repo, [first, second], None)
+
+    def test_no_private_strategy_is_recorded_as_an_explicit_none(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path / "engine")
+        manifest = self._build(repo, [], None)
+        assert (manifest.strategy_name, manifest.strategy_commit, manifest.strategy_dirty) == (
+            "none",
+            "none",
+            False,
+        )
+
+    def test_the_strategy_packages_commit_and_dirty_flag_are_recorded(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path / "engine")
+        strategy = self._repo(tmp_path / "private")
+        clean = self._build(repo, [], strategy)
+        assert (clean.strategy_name, clean.strategy_commit, clean.strategy_dirty) == (
+            "private",
+            _current_head(strategy),
+            False,
+        )
+        (strategy / "tracked.txt").write_text("v2", encoding="utf-8")
+        assert self._build(repo, [], strategy).strategy_dirty is True

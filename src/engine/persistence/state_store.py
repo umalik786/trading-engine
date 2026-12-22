@@ -358,12 +358,16 @@ class FileStateStore(_Records):
                 raise StorePathError(f"{path} exists: a new run never writes over a store")
             header = Header(run_id=run_id, manifest_hash=manifest_hash)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o644)
-            store = cls(path, fd, lock, header)
-            store._write(encode_header(header))
-            return store
         except BaseException:
             lock.release()
             raise
+        store = cls(path, fd, lock, header)
+        try:
+            store._write(encode_header(header))
+        except BaseException:
+            store.close()  # the file handle AND the lock (operator, 2026-12-22)
+            raise
+        return store
 
     @classmethod
     def open(

@@ -405,6 +405,52 @@ class TestFailedWrites:
             with pytest.raises(StoreFailedError):
                 store.append("engine_change", {"n": 5})
 
+    def test_after_a_failed_sync_the_record_may_still_be_on_disk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Operator, 2026-12-22: the write succeeded and only the sync failed,
+        so a reopened store can hold a record whose write was reported as
+        failed. PC.4c treats an intent found this way as saved but not sent."""
+        path = tmp_path / "s.jsonl"
+        _small_store(path)
+        with _open(path) as store:
+
+            def sync_fails(fd: int) -> None:  # noqa: ARG001 -- the signature os.fsync has
+                raise OSError(28, "No space left on device")
+
+            monkeypatch.setattr(state_store.os, "fsync", sync_fails)
+            with pytest.raises(StoreWriteError):
+                store.append("engine_change", {"reported": "failed"})
+            monkeypatch.undo()
+        with _open(path) as reopened:
+            assert reopened.records()[-1].data == {"reported": "failed"}
+
+    def test_a_failed_create_closes_the_file_it_opened(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "s.jsonl"
+        opened: list[int] = []
+        real_open = state_store.os.open
+
+        def recording_open(name, flags, *args):
+            fd = real_open(name, flags, *args)
+            if Path(name) == path:
+                opened.append(fd)
+            return fd
+
+        def sync_fails(fd: int) -> None:  # noqa: ARG001 -- the signature os.fsync has
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(state_store.os, "open", recording_open)
+        monkeypatch.setattr(state_store.os, "fsync", sync_fails)
+        with pytest.raises(StoreWriteError):
+            _create(path)
+        monkeypatch.undo()
+        assert opened, "the store file was opened"
+        for fd in opened:
+            with pytest.raises(OSError, match=r"Bad file descriptor|handle is invalid"):
+                state_store.os.fstat(fd)
+
     def test_a_short_write_counts_as_a_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

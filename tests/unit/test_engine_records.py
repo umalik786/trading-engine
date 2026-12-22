@@ -28,7 +28,7 @@ from engine.persistence.records import (
     rebuild,
     venue_event,
 )
-from engine.persistence.state_store import FileStateStore, MemoryStateStore
+from engine.persistence.state_store import CorruptStoreError, FileStateStore, MemoryStateStore
 
 GOLD, EUR = "XAUUSD", "EURUSD"
 SIZES = {GOLD: Decimal(100), EUR: Decimal(100000)}
@@ -189,7 +189,7 @@ def test_rebuilt_after_every_record_equals_the_live_state(
         records = store.records()
     assert len(records) == len(seen)
     for k, (_, live_book, live_accounts) in enumerate(seen, start=1):
-        book, accounts = rebuild(
+        book, accounts, _ = rebuild(
             records[:k], portfolio=portfolio, position_mode=mode, contract_sizes=SIZES
         )
         assert book.export_state() == live_book, f"book after record {k}"
@@ -202,7 +202,7 @@ def test_exact_decimal_forms_survive_the_rebuild(mode: PositionMode) -> None:
     store = MemoryStateStore(run_id="r", manifest_hash=H)
     for effect, _, _ in seen:
         store.append(*engine_change([effect]))
-    book, _ = rebuild(
+    book, _, _ = rebuild(
         store.records(), portfolio=portfolio, position_mode=mode, contract_sizes=SIZES
     )
     assert str(book.export_state()[EUR]["stop"]) == "1.10500"
@@ -218,7 +218,7 @@ def test_effects_inside_a_venue_event_are_applied_too() -> None:
     (record,) = store.records()
     assert record.type == VENUE_EVENT
     assert record.data["cursor"] == 1
-    rebuilt, _ = rebuild(
+    rebuilt, _, _ = rebuild(
         [record], portfolio=portfolio, position_mode="hedging", contract_sizes=SIZES
     )
     assert rebuilt.export_state() == book.export_state()
@@ -258,8 +258,40 @@ def test_rebuilt_after_every_step_equals_the_live_state(mode: PositionMode, tmp_
     with FileStateStore.open(path, manifest_hash=H) as store:
         records = store.records()
     for name, reported, live_book, live_accounts in steps:
-        book, accounts = rebuild(
+        book, accounts, _ = rebuild(
             records[:reported], portfolio=portfolio, position_mode=mode, contract_sizes=SIZES
         )
         assert book.export_state() == live_book, f"book after step {name!r}"
         assert accounts.export_state() == live_accounts, f"accounts after step {name!r}"
+
+
+def _venue_records(cursors: list[int]):
+    store = MemoryStateStore(run_id="r", manifest_hash=H)
+    for cursor in cursors:
+        store.append(*venue_event(cursor, {"kind": "fill"}, []))
+    return store.records()
+
+
+def _rebuild(records):
+    portfolio = Portfolio(starting_balance=D(0), contract_sizes=SIZES, position_mode="hedging")
+    return rebuild(records, portfolio=portfolio, position_mode="hedging", contract_sizes=SIZES)
+
+
+class TestVenueCursor:
+    """Operator, 2026-12-22: each venue event's cursor is exactly one more
+    than the last, starting at 1; anything else halts the rebuild."""
+
+    def test_the_last_cursor_is_returned(self) -> None:
+        assert _rebuild(_venue_records([1, 2, 3])).cursor == 3
+
+    def test_no_venue_event_is_cursor_zero(self) -> None:
+        assert _rebuild([]).cursor == 0
+
+    @pytest.mark.parametrize(
+        "cursors",
+        [[2], [1, 1], [1, 3], [1, 2, 1]],
+        ids=["not-starting-at-1", "repeat", "gap", "backwards"],
+    )
+    def test_a_cursor_out_of_step_halts(self, cursors: list[int]) -> None:
+        with pytest.raises(CorruptStoreError, match="cursor"):
+            _rebuild(_venue_records(cursors))

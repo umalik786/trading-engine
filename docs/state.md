@@ -1,10 +1,13 @@
 # Current State
 
-**Last session:** 2026-11-25 (3c.4 built, figures matched, breaks exact: **phase 3
-complete**); before that 2026-11-24 (FTMO commission verified and applied)
+**Last session:** 2026-12-22 (**PC.3 complete**: stop execution, risk distance, stop-out
+rules; the operator's four stop figures matched; all thirteen breaks exact by name);
+before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
-Next: position conventions, then orchestrator design, before phase 4.
+**Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
+2026-12-22.** **Next: PC.4** (persistent store, restartable harness), then PC.5 (exit);
+then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
 ## PHASE 3 COMPLETE (2026-11-25)
@@ -55,6 +58,7 @@ execution, risk distance, stop-out rules -> **PC.4** persistent store, restartab
 harness -> **PC.5** exit. **Status: PC.0 (spec v3.12) approved by the operator
 2026-11-25. PC.1 approved and committed 2026-11-25** (record below, "PC.1").
 **PC.2 approved and committed 2026-11-25** (record below, "PC.2").
+**PC.3 COMPLETE 2026-12-22** (record below, "Decisions 2026-12-22" onward). **Next: PC.4.**
 
 1. **Position mode lives in a venue config file**, `config/venue_ftmo_demo.yaml`
    (`position_mode: hedging`, with provenance: `margin_mode` 2, 2026-09-29). Also the
@@ -142,7 +146,8 @@ netting flip; store not reloaded on restart).
     APPROXIMATION inside the bar (the true time lies in [open, close) and is unknown),
     consistent with the rollover rule, which treats the position as gone before the
     bar's close.
-- **PC.3 status: BUILT 2026-12-22, code NOT committed (operator).** Now 856 passed,
+- **PC.3 status: COMPLETE 2026-12-22** (final record after P13 below). Was: BUILT, not
+  committed, then 856 passed,
   0 failed, 4 skipped (after the L4 stop and the three fixes below); first build: 831
   passed, 1 failed, 4 skipped. The failure is the redone 3c.3 fixture check (below); the skips are L3, L4
   and both stop runs, awaiting the operator's figures. No test's expected value was
@@ -398,6 +403,17 @@ three TestOpeningPending cases that expect False; TestAssess and
 TestDirectionChangeWhileOpeningPending (they pass the flag to `assess` directly);
 test_a_pending_close_is_not_an_opening_order x2 (a close was never opening); every other
 run (identical targets restated, so no stop or direction change meets an unfilled order).
+**P13 RUN 2026-12-22 (after commit 49db7b9): EXACT by name, 10/10**; restored, SHA-256
+identical; suite after: 860 passed, 0 failed, 0 skipped.
+**The five step-5 tests have now all been seen failing -- shown failing BY A BREAK, NOT
+before the fix was built:** the three refusal tests
+(`test_adding_a_stop_...[hedging]`, `test_changing_a_stop_...[hedging]` and `[netting]`)
+under P13; `test_a_pending_close_is_not_an_opening_order[hedging]` and `[netting]` under
+P10. Recorded as such, not as tests-first.
+**PC.3 COMPLETE 2026-12-22:** the operator's four 3c.3 stop figures matched (L3 2.45, L4
+-0.25 at stop 3065.50, runs 22315.825 and -2406.125); P1-P13 all exact by name; 860
+passed, 0 failed, 0 skipped. **Next: PC.4** (persistent store, restartable harness; the
+operator's note on reloading saved intents rather than re-planning stands). Not started.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

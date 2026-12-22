@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from engine.core.manifest import RunManifest, build_manifest, hash_config_file
+from engine.core.manifest import RunManifest, build_manifest, hash_config_file, identity_hash
 
 
 def _init_git_repo(repo_root: Path) -> None:
@@ -93,3 +93,47 @@ class TestManifest:
                 seed=1,
                 run_started_at=datetime.now(UTC),
             )
+
+
+def _manifest(**changes) -> RunManifest:
+    fields = {
+        "commit_hash": "c" * 40,
+        "working_tree_dirty": False,
+        "config_hash": "f" * 64,
+        "data_range_start": datetime(2025, 1, 1, tzinfo=UTC),
+        "data_range_end": datetime(2025, 2, 1, tzinfo=UTC),
+        "seed": 7,
+        "run_started_at": datetime(2026, 12, 22, 10, 0, tzinfo=UTC),
+    }
+    fields.update(changes)
+    return RunManifest(**fields)
+
+
+class TestIdentityHash:
+    """The run's identity for the store header (PC.4b, spec §5.4): a resume
+    under different code, config, data or seed halts. The start time is not
+    part of it -- a resume starts later by definition."""
+
+    def test_the_start_time_is_not_part_of_the_identity(self) -> None:
+        later = _manifest(run_started_at=datetime(2026, 12, 23, 9, 0, tzinfo=UTC))
+        assert identity_hash(_manifest()) == identity_hash(later)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"commit_hash": "d" * 40},
+            {"working_tree_dirty": True},
+            {"config_hash": "e" * 64},
+            {"data_range_start": datetime(2025, 1, 2, tzinfo=UTC)},
+            {"data_range_end": datetime(2025, 2, 2, tzinfo=UTC)},
+            {"seed": 8},
+        ],
+        ids=["commit", "dirty", "config", "start", "end", "seed"],
+    )
+    def test_every_identity_field_changes_it(self, change: dict) -> None:
+        assert identity_hash(_manifest(**change)) != identity_hash(_manifest())
+
+    def test_it_is_a_sha256_hex_digest(self) -> None:
+        digest = identity_hash(_manifest())
+        assert len(digest) == 64
+        int(digest, 16)

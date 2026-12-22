@@ -114,6 +114,7 @@ from engine.brokers.sim import SimBroker
 from engine.core.instruments import InstrumentSpec
 from engine.core.portfolio import ExitPrices, Portfolio, PortfolioView, Position
 from engine.core.positions import PositionBook
+from engine.core.stop_accounts import StopAccounts, StopOut  # noqa: F401 -- StopOut re-exported
 from engine.core.types import Bar, Fill, Order, PositionMode, TargetPosition
 from engine.costs.base import CostModel
 from engine.costs.zero import ZeroCostModel
@@ -135,23 +136,6 @@ class RolloverInsideStoppedBarError(RuntimeError):
     case 6). The stop's time inside the bar is unknown, so whether the
     position was held at the rollover cannot be known either; refused
     rather than guessed. Never on M15 bars, whose edges carry the rollover."""
-
-
-@dataclass(frozen=True)
-class StopOut:
-    """One stopped ticket (PC.3). `budget` is the loss it was sized for
-    (loss per lot at sizing x its lots), None when it had no risk budget;
-    `overrun` = actual loss minus budget, swap excluded, None without a
-    budget; `stop_moved` flags a stop moved after entry."""
-
-    ticket: str
-    symbol: str
-    lots: Decimal
-    fill_price: Decimal
-    actual_loss: Decimal
-    budget: Decimal | None
-    overrun: Decimal | None
-    stop_moved: bool
 
 
 class NoBarForTargetError(RuntimeError):
@@ -272,7 +256,7 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     orders: list[Order] = []
     fills: list[Fill] = []
 
-    accounts = _StopAccounts(contract_sizes)
+    accounts = StopAccounts(contract_sizes)
     applied: dict[str, TargetPosition] = {}  # symbol -> the target last applied
     order_target: dict[str, TargetPosition] = {}  # client_order_id -> its target
     # Each symbol's latest bar: the DECIDING bar for a target in that symbol,
@@ -544,86 +528,6 @@ def _refuse_a_rollover_inside(bar: Bar, costs: CostModel, stopped: Sequence[Posi
                 "and a rollover falls strictly inside that bar; the stop's time inside "
                 "the bar is unknown, so the two cannot be ordered (case 6)"
             )
-
-
-class _StopAccounts:
-    """Per-ticket bookkeeping for the overrun (PC.3, addition 5): the loss
-    each ticket was sized for, its entry commission, and whether its stop
-    was moved after entry. Reporting only -- nothing here trades.
-
-    The budget of a ticket is the loss per lot at its sizing times its
-    lots, None if any part of it was opened without a risk budget (a
-    quantity target, or no stop). A reduction scales the budget and the
-    entry commission by the lots left (one bounded division, reporting
-    only). The actual loss at a stop is the price loss plus the entry and
-    exit commissions; swap is NOT in it (case 7)."""
-
-    def __init__(self, contract_sizes: Mapping[str, Decimal]) -> None:
-        self._sizes = dict(contract_sizes)
-        self._order_budget: dict[str, Decimal | None] = {}
-        self._budget: dict[str, Decimal | None] = {}
-        self._entry_fees: dict[str, Decimal] = {}
-        self._moved: set[str] = set()
-        self.stop_outs: list[StopOut] = []
-
-    def budget_for(self, client_order_id: str, per_lot: Decimal | None) -> None:
-        self._order_budget[client_order_id] = per_lot
-
-    def stops_moved(self, positions: Sequence[Position]) -> None:
-        self._moved.update(p.ticket for p in positions)
-
-    def record_fills(self, fills: Sequence[Fill], held: dict[str, Decimal]) -> None:
-        for fill in fills:
-            before = held.get(fill.ticket, Decimal(0))
-            opposite = before != 0 and (before > 0) != (fill.quantity > 0)
-            closing = min(abs(fill.quantity), abs(before)) if opposite else Decimal(0)
-            opening = abs(fill.quantity) - closing
-            if closing:
-                self._reduce(fill.ticket, abs(before), closing)
-            if opening:
-                per_lot = self._order_budget.get(fill.client_order_id)
-                part = per_lot * opening if per_lot is not None else None
-                had = self._budget.get(fill.ticket, Decimal(0))
-                self._budget[fill.ticket] = None if had is None or part is None else had + part
-                self._entry_fees[fill.ticket] = self._entry_fees.get(
-                    fill.ticket, Decimal(0)
-                ) + fill.fees * opening / abs(fill.quantity)
-            held[fill.ticket] = before + fill.quantity
-
-    def record_stops(self, fills: Sequence[Fill], before: Mapping[str, Position]) -> None:
-        for fill in fills:
-            position = before[fill.ticket]
-            price_pnl = (position.quantity * fill.price - position.cost) * self._sizes[fill.symbol]
-            actual = -price_pnl + self._entry_fees.get(fill.ticket, Decimal(0)) + fill.fees
-            budget = self._budget.get(fill.ticket)
-            self.stop_outs.append(
-                StopOut(
-                    ticket=fill.ticket,
-                    symbol=fill.symbol,
-                    lots=abs(position.quantity),
-                    fill_price=fill.price,
-                    actual_loss=actual,
-                    budget=budget,
-                    overrun=actual - budget if budget is not None else None,
-                    stop_moved=fill.ticket in self._moved,
-                )
-            )
-            self._forget(fill.ticket)
-
-    def _reduce(self, ticket: str, lots_before: Decimal, closing: Decimal) -> None:
-        left = lots_before - closing
-        if left == 0:
-            self._forget(ticket)
-            return
-        budget = self._budget.get(ticket)
-        if budget is not None:
-            self._budget[ticket] = budget * left / lots_before
-        self._entry_fees[ticket] = self._entry_fees.get(ticket, Decimal(0)) * left / lots_before
-
-    def _forget(self, ticket: str) -> None:
-        self._budget.pop(ticket, None)
-        self._entry_fees.pop(ticket, None)
-        self._moved.discard(ticket)
 
 
 def _accrue_financing(

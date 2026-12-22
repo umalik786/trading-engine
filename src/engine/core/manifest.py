@@ -10,6 +10,7 @@ doesn't reflect the code that produced it is worse than no manifest at all.
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -78,3 +79,23 @@ def build_manifest(
         seed=seed,
         run_started_at=datetime.now(UTC),
     )
+
+
+def identity_hash(manifest: RunManifest) -> str:
+    """The run's identity for the store header (spec §5.4, PC.4b): commit,
+    dirty flag, config, data range and seed -- not the start time, since a
+    resume starts later by definition. A resume under another identity halts.
+
+    NOTE (operator, 2026-12-22): the dirty flag says only THAT the working tree
+    differs from the commit, not HOW. Two different uncommitted versions of
+    the code on one commit give the same identity."""
+    identity = {
+        "commit_hash": manifest.commit_hash,
+        "working_tree_dirty": manifest.working_tree_dirty,
+        "config_hash": manifest.config_hash,
+        "data_range_start": manifest.data_range_start.isoformat(),
+        "data_range_end": manifest.data_range_end.isoformat(),
+        "seed": manifest.seed,
+    }
+    text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()

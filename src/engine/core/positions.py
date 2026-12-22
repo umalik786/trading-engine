@@ -40,9 +40,9 @@ so the ids stay deterministic (§5.2) and no two orders share one.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from engine.core.portfolio import PortfolioView
 from engine.core.types import Order, PositionMode, TargetPosition
@@ -65,7 +65,16 @@ class StopRemovalRefusedError(ValueError):
 class PositionBook:
     """Plans orders against the ledger, for one position mode."""
 
-    def __init__(self, portfolio: PortfolioView, position_mode: PositionMode) -> None:
+    def __init__(
+        self,
+        portfolio: PortfolioView,
+        position_mode: PositionMode,
+        *,
+        journal: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> None:
+        # PC.4b: told of every state change, as an effect a store can keep and
+        # `apply_effect` can replay (spec §5.4). None: nothing is reported.
+        self._journal = journal
         if portfolio.position_mode != position_mode:
             raise ValueError(
                 f"the book's position mode ({position_mode}) and the ledger's "
@@ -112,12 +121,14 @@ class PositionBook:
             self._sized_by[target.symbol] = (target.weight, target.stop_price)
         self._stops[target.symbol] = target.stop_price
         self._rejected.pop(target.symbol, None)
+        self._report(target.symbol)
 
     def record_rejected_stop(self, target: TargetPosition) -> None:
         """Remember a target whose stop move the venue rejected (case 4). If
         the OLD stop is then hit, the stop-out consumes this target too
         (operator decision 3, 2026-12-22). Forgotten once a target is applied."""
         self._rejected.setdefault(target.symbol, []).append(_identity(target))
+        self._report(target.symbol)
 
     def opening_pending(self, symbol: str, pending_orders: Sequence[Order]) -> bool:
         """Whether an unfilled order for `symbol` OPENS or adds (fix 2). Under
@@ -135,6 +146,63 @@ class PositionBook:
                 return True
             position += signed
         return False
+
+    def export_state(self) -> dict[str, Any]:
+        """The book's engine state, per symbol, as plain values a store can
+        keep (PC.4b): the weight and stop that sized it, the stop in force,
+        the consumed (direction, stop) pairs and why, and the rejected stop
+        moves. Symbols with nothing recorded are absent."""
+        symbols = {*self._sized_by, *self._stops, *self._consumed, *self._rejected}
+        states = {symbol: self._symbol_state(symbol) for symbol in sorted(symbols)}
+        return {symbol: state for symbol, state in states.items() if state is not None}
+
+    def apply_effect(self, effect: Mapping[str, Any]) -> None:
+        """Replay one journalled effect: set a symbol's state to what it was
+        reported as. Used to rebuild the book from a store; reports nothing."""
+        if effect.get("op") != "book.symbol":
+            raise ValueError(f"unknown effect for the book: {effect.get('op')!r}")
+        symbol, state = effect["symbol"], effect["state"]
+        for table in (self._sized_by, self._stops, self._consumed, self._rejected):
+            table.pop(symbol, None)
+        if state is None:
+            return
+        if state["sized_by"] is not None:
+            weight, stop = state["sized_by"]
+            self._sized_by[symbol] = (weight, stop)
+        if state["stop"] is not None:
+            self._stops[symbol] = state["stop"]
+        if state["consumed"] is not None:
+            pairs = frozenset((direction, stop) for direction, stop in state["consumed"]["pairs"])
+            self._consumed[symbol] = (pairs, state["consumed"]["by"])
+        if state["rejected"]:
+            self._rejected[symbol] = [(direction, stop) for direction, stop in state["rejected"]]
+
+    def _symbol_state(self, symbol: str) -> dict[str, Any] | None:
+        """One symbol's state, normalised: an absent entry and an empty one
+        mean the same to every rule in this class, so they export the same."""
+        sized_by = self._sized_by.get(symbol)
+        consumed = self._consumed.get(symbol)
+        state = {
+            "sized_by": list(sized_by) if sized_by is not None else None,
+            "stop": self._stops.get(symbol),
+            "consumed": (
+                {
+                    "pairs": sorted([list(p) for p in consumed[0]], key=_pair_order),
+                    "by": consumed[1],
+                }
+                if consumed is not None
+                else None
+            ),
+            "rejected": [list(pair) for pair in self._rejected.get(symbol, [])],
+        }
+        empty = all(state[k] is None for k in ("sized_by", "stop", "consumed"))
+        return None if empty and not state["rejected"] else state
+
+    def _report(self, symbol: str) -> None:
+        if self._journal is not None:
+            self._journal(
+                {"op": "book.symbol", "symbol": symbol, "state": self._symbol_state(symbol)}
+            )
 
     def stop_in_force(self, symbol: str) -> Decimal | None:
         """The stop of the last target applied to `symbol`, or None."""
@@ -170,6 +238,7 @@ class PositionBook:
             if (direction, target.stop_price) in consumed[0]:
                 return "consumed"
             del self._consumed[target.symbol]
+            self._report(target.symbol)  # a clearing is a change too (R15)
         if committed == 0:
             return "size"
         if direction != _sign(committed):
@@ -215,6 +284,7 @@ class PositionBook:
         if by == "stop_out":
             pairs.update(rejected)  # operator decision 3
         self._consumed[target.symbol] = (frozenset(pairs), by)
+        self._report(target.symbol)
 
     def consumed_by(self, symbol: str) -> ConsumedBy | None:
         """Why `symbol`'s target is consumed, or None if it is not."""
@@ -317,6 +387,12 @@ class PositionBook:
         if flipping:
             legs.append((target, None))  # then open the new direction
         return legs
+
+
+def _pair_order(pair: list) -> tuple[int, bool, Decimal]:
+    """A stable order for (direction, stop) pairs; None stops first."""
+    direction, stop = pair
+    return (direction, stop is not None, stop if stop is not None else Decimal(0))
 
 
 def _identity(target: TargetPosition) -> tuple[int, Decimal | None]:

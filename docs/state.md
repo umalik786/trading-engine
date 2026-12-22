@@ -420,8 +420,8 @@ operator's note on reloading saved intents rather than re-planning stands). Not 
 
 **Plan approved 2026-12-22 with changes; split into three stages, each reviewed:**
 **PC.4a** spec v3.14, the id fix, the SimVenue split -> **PC.4b** the store -> **PC.4c** the
-restart. **Status: PC.4a built 2026-12-22, code NOT committed, awaiting operator review;
-PC.4b and PC.4c not started.** PC.4a: docs committed (1bca465). Id fix, test first: the new
+restart. **Status: PC.4a COMPLETE 2026-12-22 (207a525). PC.4b built 2026-12-22, committed
+as WIP for review, breaks pending (record below). PC.4c not started.** PC.4a: docs committed (1bca465). Id fix, test first: the new
 `tests/golden/test_intent_ids.py` (two instruments closing at the same instant, two
 decisions for gold, both modes) failed 4/4 before the fix -- one fill, identical ids --
 and passes after; ids are now `<strategy>:<processed symbol>@<close>:<target symbol>:<index>`.
@@ -459,6 +459,65 @@ live; entry commission rebuilt from the deal ledger; notes saved as events; no a
 recovery; rollovers and marking move into SimVenue; one store per run, the header carrying
 the manifest hash. The store goes in `src/` (`persistence/state_store.py`); the split
 harness stays in `tests/` until the orchestrator is designed.
+
+**PC.4b -- the store (built 2026-12-22).** `src/engine/persistence/state_store.py` (file and
+memory stores, one encoding, the checks), `src/engine/persistence/records.py` (record types
+`engine_change` and `venue_event`, rebuilding), a change journal plus `export_state` /
+`apply_effect` on `PositionBook` and on `StopAccounts` (moved unchanged from the harness to
+`src/engine/core/stop_accounts.py`, being engine state), and `manifest.identity_hash` for the
+header. Not connected to the run loop. Tests first, shown failing against stubs (70 failed,
+14 errors from the store fixture, 4 passing by construction), then built: **951 passed, 0
+failed, 1 skipped** (the symbolic-link path test: this Windows account may not create
+links; it runs on Linux CI). No existing expected value changed.
+- **Found while building:** Windows releases a killed process's file lock "at a time
+  determined by available system resources", not at once -- the killed-holder test failed
+  on the first build. Taking the lock now waits up to 5 s (`lock_wait`) before refusing.
+- **Manifest (operator's point 8):** it records only THAT the working tree is dirty, not
+  how; two different uncommitted versions on one commit give the same identity hash.
+  Reported; not changed.
+- **Time per synced write on this laptop:** median 0.37-0.39 ms over three runs of 300
+  (p90 0.49-0.54 ms, max 1.62 ms) -- about 2,600 records a second; memory store 0.047 ms.
+- **Per-step rebuild test added after the build** (`test_rebuilt_after_every_step_equals_
+  the_live_state`): the per-record test compares only when a change is reported, so a step
+  that changed state without reporting it could pass. Not seen failing before the build;
+  breaks R8, R9 and R15 are its demonstration.
+- **Breaks held -- predictions written 2026-12-22 BEFORE any run; NOT run** (x2 = both modes):
+  - **R5 a partial last line silently dropped** (`_load` trims to the last LF instead of
+    raising): 3 -- tests/unit/test_state_store.py: TestEveryByte::test_every_cut_halts_as_an_unfinished_write_or_ends_a_
+    record, ::test_every_changed_byte_halts (the final LF changed); TestFileStore::
+    test_an_empty_file_halts_as_an_unfinished_write.
+  - **R6 decimals stored as floats** (`_to_json` writes `float(value)`): 32 -- every record
+    holding a Decimal is refused on read-back, at append. tests/unit/test_state_store.py: TestValues::test_a_decimal_
+    keeps_its_exact_written_form x7 params, ::test_plain_values_round_trip; TestFileStore::
+    test_records_load_back_as_written, ::test_appending_after_a_reopen_continues_the_sequence,
+    ::test_the_file_holds_bytes_with_lf_line_endings_only, ::test_earlier_bytes_are_never_
+    rewritten, ::test_a_new_run_refuses_an_existing_store, ::test_a_different_manifest_halts;
+    TestEveryByte both; TestOneOwner all four; TestFailedWrites all three; TestBothStores::
+    test_records_round_trip [file], [memory]. tests/unit/test_engine_records.py: test_rebuilt_after_every_record_equals_
+    the_live_state x2 = both modes, test_rebuilt_after_every_step_equals_the_live_state x2 = both modes,
+    test_exact_decimal_forms_survive_the_rebuild x2 = both modes, test_effects_inside_a_venue_event_are_
+    applied_too.
+  - **R7 why-consumed not saved** (`PositionBook.apply_effect` restores every consumption as
+    "stop_out"): 4 -- tests/unit/test_engine_records.py: test_rebuilt_after_every_record_equals_the_live_state x2 = both modes,
+    test_rebuilt_after_every_step_equals_the_live_state x2 = both modes.
+  - **R8 rejected stop moves not saved** (`record_rejected_stop` reports nothing): 2 -- tests/unit/test_engine_records.py:
+    test_rebuilt_after_every_step_equals_the_live_state x2 = both modes. (The per-record test passes:
+    the stop-out's report carries the full state.)
+  - **R9 stop-moved flags not saved** (`stops_moved` reports nothing): 2 -- tests/unit/test_engine_records.py:
+    test_rebuilt_after_every_step_equals_the_live_state x2 = both modes.
+  - **R11 checksums not checked** (`_check_sum` skips the comparison): 5 -- tests/unit/test_state_store.py:
+    TestLines::test_the_checksum_covers_the_sequence_number_and_the_type x2 params,
+    ::test_the_checksum_covers_the_data, ::test_the_header_has_a_checksum; TestEveryByte::
+    test_every_changed_byte_halts (a digit changed inside a value stays canonical).
+  - **R15 clearing a consumed target not saved** (`assess` reports nothing when it clears):
+    4 -- tests/unit/test_engine_records.py: test_rebuilt_after_every_step_equals_the_live_state x2 = both modes,
+    test_rebuilt_after_every_record_equals_the_live_state x2 = both modes (the flat target's clearing
+    leaves gold stale at the next report, for EURUSD).
+  - **R18 the lock removed** (`_Lock.take` takes no lock): 3 -- tests/unit/test_state_store.py: TestOneOwner::test_a_
+    second_open_in_this_process_is_refused, ::test_a_second_process_is_refused_while_the_
+    first_holds_it, ::test_the_lock_dies_with_a_killed_process.
+  - **R19 writing continues after a failed write or sync** (`append` ignores the failure):
+    3 -- tests/unit/test_state_store.py: TestFailedWrites, all three.
 
 **For PC.4c (operator, 2026-12-22; spec §5.3 v3.14):** a bar the engine died in the middle
 of is finished on restart only if no newer bar, of any symbol, has closed since; otherwise

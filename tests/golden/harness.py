@@ -1490,6 +1490,15 @@ class SimVenue:
         return self._broker.positions()
 
     def tick(self, bar: Bar) -> VenueTick:
+        # Refused before anything is changed or journalled (operator,
+        # 2026-12-23): a bar processed twice once showed only as an IndexError.
+        last = self._last_close.get(bar.symbol)
+        if last is not None and bar.ts_close <= last:
+            raise ValueError(
+                f"the venue refuses {bar.symbol}'s bar closing {bar.ts_close.isoformat()}: "
+                f"not later than the last {bar.symbol} bar it processed, closing "
+                f"{last.isoformat()}"
+            )
         self._log("venue_tick", {"bar": asdict(bar)})
         return self._tick(bar)
 

@@ -324,6 +324,46 @@ def test_f_the_venue_journals_a_submit_before_answering(
     reopened.close()
 
 
+def _venue_state(venue: SimVenue, journal: Path) -> tuple[Any, ...]:
+    return (
+        venue.ticked,
+        list(venue.events),
+        [o.client_order_id for o in venue.pending_orders()],
+        [(p.ticket, p.quantity) for p in venue.positions()],
+        journal.read_bytes(),
+    )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_venue_refuses_a_bar_not_later_than_its_symbols_last_before_anything(
+    mode: PositionMode, tmp_path: Path
+) -> None:
+    """Operator, 2026-12-23 (R25's first round): a bar processed twice showed
+    only as an IndexError at the end of the data. The venue refuses a bar
+    whose close time is not later than the last bar it processed for that
+    symbol, before it changes or journals anything. Another symbol's bar at
+    the same close is accepted."""
+    journal = tmp_path / "venue.jsonl"
+    venue = SimVenue.create(
+        ZeroCostModel(contract_sizes=sc.SIZES),
+        starting_balance=sc.BALANCE,
+        contract_sizes=sc.SIZES,
+        position_mode=mode,
+        journal=journal,
+    )
+    gold = [sc.bar(GOLD, k, row) for k, row in enumerate(["2000", "2010"])]
+    venue.tick(gold[0])
+    venue.tick(sc.bar(EUR, 0, "1.1000"))  # the same close, another symbol: accepted
+    venue.tick(gold[1])
+    venue.submit(_close("0.30", None))  # a re-ticked bar would fill it at its open
+    before = _venue_state(venue, journal)
+    for again in (gold[1], gold[0]):  # the same close, then an earlier one
+        with pytest.raises(ValueError, match="not later than"):
+            venue.tick(again)
+        assert _venue_state(venue, journal) == before
+    venue.close()
+
+
 # --- 2. two targets on one bar ------------------------------------------------------
 #
 # The scenario's targets, but BOTH returned on each gold bar, gold first: the

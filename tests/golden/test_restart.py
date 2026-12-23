@@ -329,10 +329,13 @@ def test_an_intent_of_several_orders_is_resent_unchanged_after_its_first(
 ) -> None:
     """The PC.1 note (operator, 2026-11-25): the flip at gold t5 is planned as
     several orders; killed after the first is sent, the rest are sent as saved
-    -- ids, lots, tickets -- never re-planned."""
+    -- ids, lots, tickets -- never re-planned. The whole comparable result,
+    engine state included, equals the uninterrupted run (operator,
+    2026-12-23: without it, a replayed cursor under netting went unseen)."""
     base = sc.run(mode, paths())
     result = sc.run(mode, paths(), deaths=[Death(Point("order_sent_recorded", 10, 0))])
     assert result.orders == base.orders
+    assert sc.comparable(result) == sc.comparable(base)
     flip = _intent_at(result, 10)
     ids = [o["client_order_id"] for o in flip.data["orders"]]
     assert len(ids) == (3 if mode == "hedging" else 2)
@@ -564,9 +567,13 @@ def _first_line(process: subprocess.Popen, timeout: float) -> str:
         "intent_recorded:10:0",
         "stop_modified:4:0",
         "order_submitted:10:0",
-        # Between gold's and EURUSD's bars of instant 6, where EURUSD's bar stops
-        # its long: a lost bar changes the result (operator, 2026-12-23; at bar 4
-        # EURUSD's bar changes nothing, so a lost bar went unseen).
+        # Between gold's and EURUSD's bars of an instant, at two places (operator,
+        # 2026-12-23). Bar 4 (instant 2): positions are open, so a restart that
+        # reads them from the wrong place is seen (R10); EURUSD's bar there
+        # changes nothing, so a lost bar is not. Bar 12 (instant 6): EURUSD's bar
+        # stops its long, so a lost bar is seen; nothing is open at the restart,
+        # so R10 is not. Each sees what the other cannot.
+        "venue_mid_instant:4:0",
         "venue_mid_instant:12:0",
     ],
 )

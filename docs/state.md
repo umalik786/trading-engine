@@ -1131,6 +1131,20 @@ Originals and the first recheck stand above; this is beside them. Each with its 
   these zero-cost or boundary-rollover fixtures adds no event, and those tests check rules,
   not equality.
 
+**Review 4 (operator, 2026-12-23): 42dcff4 approved; the real-process kill moved.** At
+`venue_mid_instant:4:0` it could not detect a lost bar: with both `_venue_finishes_instant`
+calls removed it still passed, because EURUSD's bar of instant 2 changes nothing. **Moved
+to `venue_mid_instant:12:0`** (instant 6, where EURUSD's bar stops its long). Shown: with
+both calls replaced by `pass`, `test_a_real_process_killed...[hedging-venue_mid_instant:12:0]`
+and `[netting-...]` FAIL (2 failed, 6 passed); restored (harness SHA-256 e24e676b...,
+identical), all 8 pass.
+**Predictions traced for the move (originals stand):** "proc mid" x2 is in R2, R3, R10, R24
+and R25. At bar 12 each still fails -- R2 halts on the first known fill; R3 hedging raises,
+netting's doubled ledger moves EURUSD's stop-out at bar 13; R10 halts on rule E; R24 never
+reaches the point; R25 loses EURUSD's bar of instant 6 (bar 13), which stops its long. **No
+count changes.** Full run after the move: 1234 passed, 0 failed, 1 skipped. But R25's "proc mid x2" was WRONG at bar 4 (it passed, as the operator
+found): the move makes that prediction true rather than the prediction having been right.
+
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 
 - **Tests first, shown failing:** 92 red against stubs, every one for the right reason

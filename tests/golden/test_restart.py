@@ -564,7 +564,10 @@ def _first_line(process: subprocess.Popen, timeout: float) -> str:
         "intent_recorded:10:0",
         "stop_modified:4:0",
         "order_submitted:10:0",
-        "venue_mid_instant:4:0",  # between gold's and EURUSD's bars of instant 2
+        # Between gold's and EURUSD's bars of instant 6, where EURUSD's bar stops
+        # its long: a lost bar changes the result (operator, 2026-12-23; at bar 4
+        # EURUSD's bar changes nothing, so a lost bar went unseen).
+        "venue_mid_instant:12:0",
     ],
 )
 @pytest.mark.parametrize("mode", MODES)

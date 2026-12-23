@@ -614,6 +614,8 @@ This routine is absent from the reference framework and is the most likely cause
 
 *Backtest note (PC.4a):* the simulated venue's tick currently hands the engine two snapshots a real venue does not give -- the bar's tickets just before the fills and just before the stops. In PC.4c the engine must work these out from the numbered venue events and its own store; the snapshots are temporary. *Removed in PC.4c (2026-12-23): the engine reads them from its own ledger of applied venue events.*
 
+*PC.4c and PC.4 COMPLETE 2026-12-23: built to v3.15-v3.18; second-round breaks all matched by name (see `docs/state.md`). Next: PC.5 (exit).*
+
 *v3.15 (PC.4c, operator 2026-12-23; designed, not built). The full design, with the table of every point the process can die at, is in `docs/state.md`, "PC.4c -- the restart: design".*
 
 - **The order of saved records for one bar:** one `venue_event` record per new venue event, in cursor order; then, for each target the strategy returns, in order: [`stop_move_attempt`] -> `intent` -> one `order_sent` per order as it is sent; then a `watermark` record. Every record is synced before anything that depends on it.

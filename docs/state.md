@@ -1,15 +1,17 @@
 # Current State
 
-**Last session:** 2026-12-23 (**PC.4c designed, then BUILT (WIP)**: operator decisions
+**Last session:** 2026-12-23 (**PC.4c COMPLETE, and with it PC.4**: operator decisions
 A-F; whole instants before decisions (the look-ahead fix); half-finished instants and bad
-bar streams; breaks R1-R25 RUN: 11 of 15 match by name, R3/R4/R10/R25 do not -- NOT complete, stopped for the operator; see "Break results" and "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
+bar streams; breaks round 1: 11 of 15 matched by name; three test gaps closed; round 2:
+all 15 matched by name; see "Break results, second round"). **Next: PC.5 (exit).**
+Earlier: 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
 2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
-PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed and built 2026-12-23,
-WIP: breaks run 2026-12-23, 11 of 15 match by name; R3, R4, R10, R25 do not (see "Break results"); awaiting the operator**; then PC.5
+PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) complete 2026-12-23; PC.4
+complete 2026-12-23**; next PC.5
 (exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
@@ -1250,6 +1252,39 @@ traced changes.
   have positions (R13), no death point between the split records (R14), no newer bar
   (R16, R22), ids compare run-to-run under the same break (R17), gold-only attempt and
   feature fixtures (R21, R23). P4: as at the other three points, each passed round 1.
+
+**Break results, second round (run 2026-12-23 at 4a5e64b; the predictions above stand
+unedited).** Exact edits as round 1 (every one applied at the stated count). After every
+break: restored, harness SHA-256 identical, `git diff -- src tests` empty.
+
+| Break | Scope | Round 1 predicted / actual | Round 2 predicted | Round 2 actual | Names match |
+|---|---|---|---|---|---|
+| R1 | changed/added (6) | 26 / 26 | 2 | 2 | yes |
+| R2 | full | 75 / 75 | 77 | 77 | yes |
+| R3 | full | 62 / 62 | 65 | 65 | yes |
+| R4 | full | 8 / 10 | 10 | 10 | yes |
+| R10 | full | 60 / 58 | 60 | 60 | yes |
+| R12 | changed/added (6) | 12 / 12 | 0 | 0 | yes |
+| R13 | changed/added (6) | 2 / 2 | 0 | 0 | yes |
+| R14 | changed/added (6) | 4 / 4 | 0 | 0 | yes |
+| R16 | changed/added (6) | 16 / 16 | 0 | 0 | yes |
+| R17 | changed/added (6) | 26 / 26 | 0 | 0 | yes |
+| R21 | changed/added (6) | 6 / 6 | 0 | 0 | yes |
+| R22 | changed/added (6) | 6 / 6 | 0 | 0 | yes |
+| R23 | changed/added (6) | 2 / 2 | 0 | 0 | yes |
+| R24 | full | 26 / 26 | 28 | 28 | yes |
+| R25 | full | 18 / 34 | 34 | 34 | yes |
+
+**Causes checked by message, not only by name:** R25's 16 downtime tests all fail with
+the venue's refusal ("not later than"), none by `IndexError`. P4 fails as traced: R2 "filled
+order ... which no saved intent placed"; R3 hedging, the ledger refuses the replayed 0.30
+fill on ticket 1; R3 netting, the doubled ledger shows in the stop-outs (0.20 against
+0.10); R10, "ticket 1 holds stop None at the venue, but the engine's stop in force is
+1990" (rule E); R24, "the child never reached venue_mid_instant:4:0". S[netting] under R3
+fails on the new `comparable` assertion. **No missed prediction in round 2.**
+
+**Outcome: PC.4c COMPLETE 2026-12-23, and with it PC.4.** Final full run after the last
+restore (`uv run pytest -m "not requires_mt5"`): 1238 passed, 0 failed, 1 skipped, 6 min 28 s. **Next: PC.5 (exit). Not started.**
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

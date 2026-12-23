@@ -103,11 +103,12 @@ fill in step 2, so the two cannot drift apart.
 from __future__ import annotations
 
 import csv
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, Literal
 
 from engine.brokers.base import Rejection
 from engine.brokers.sim import SimBroker
@@ -145,6 +146,76 @@ class NoBarForTargetError(RuntimeError):
     instruments, and the result would silently omit one of them."""
 
 
+# --- PC.4c: the restart -- DESIGNED, NOT BUILT (docs/state.md, "PC.4c -- the
+# restart: design"; spec v3.15 §5.3). These names exist so the failing tests
+# can be written against them; using any of them raises "not built yet".
+
+NOT_BUILT = "PC.4c: the restart is not built yet"
+
+# Every named place in one bar where a test may kill the engine, in the order
+# an uninterrupted bar reaches them.
+DEATH_POINTS: tuple[str, ...] = (
+    "bar_start",  # the venue has ticked the bar; nothing of it recorded
+    "event_recorded",  # after one venue_event record (occurrence: the nth of the bar)
+    "attempt_recorded",  # after a stop_move_attempt record, before any stop is sent
+    "stop_modified",  # after the venue answered one ticket's stop move
+    "intent_recorded",  # after an intent record, before any of its orders is sent
+    "order_submitted",  # after the venue accepted a submit, before order_sent
+    "order_sent_recorded",  # after an order_sent record
+    "bar_decided",  # every target recorded and sent, before the watermark
+    "watermark_recorded",  # after the watermark record
+)
+
+# Every named step of a restart where a test may kill it again.
+RESTART_STEPS: tuple[str, ...] = (
+    "restart_opened",  # store opened and rebuilt, the venue read; nothing written
+    "restart_recorded",  # after the restart record
+    "restart_event_recorded",  # after replaying one venue event
+    "restart_stop_modified",  # resolving an attempt: after one ticket's stop move
+    "restart_outcome_recorded",  # after the attempt's intent (outcome) record
+    "restart_bar_skipped",  # after a bar_skipped record
+    "restart_order_cancelled",  # after an order_cancelled record
+    "restart_order_submitted",  # after resending a saved order
+    "restart_order_sent_recorded",  # after its order_sent record
+    "restart_done",  # everything resolved; finishing or resuming next
+)
+
+
+@dataclass(frozen=True)
+class Point:
+    """One place a run reached: a name from DEATH_POINTS or RESTART_STEPS; the
+    bar being processed (for a restart step: the newest bar closed when the
+    restart happens); which time that name was reached within the bar or the
+    restart (0 first); and how many restarts came before (0 in the first life)."""
+
+    name: str
+    bar_index: int
+    occurrence: int = 0
+    restart: int = 0
+
+
+@dataclass(frozen=True)
+class Death:
+    """Kill the engine the first time `at` is reached; the venue then goes
+    through `downtime_bars` bars alone (cut at the end of the data).
+    `during_downtime`, if given, is done to the venue at the START of the
+    downtime, so the downtime bars can fill what it sends."""
+
+    at: Point
+    downtime_bars: int = 0
+    during_downtime: Callable[[SimVenue], None] | None = None
+
+
+class Killed(BaseException):
+    """Raised at a death point. A BaseException so no `except Exception` in
+    the engine can swallow it, as nothing can catch a real kill."""
+
+
+class UnexplainedPositionError(RuntimeError):
+    """The venue holds a ticket, or reported a fill, that no saved intent
+    explains (spec §5.3 step 4): halt before sending anything."""
+
+
 @dataclass(frozen=True)
 class BacktestResult:
     """Everything the run produced, so a failure can be read rather than
@@ -175,6 +246,15 @@ class BacktestResult:
     stop_outs: tuple = ()
     rejections: tuple = ()
     final_positions: tuple = ()
+    # PC.4c (not built): the engine's state at the end (book, accounts, the
+    # target applied per symbol, watermark, each order's status); every Point
+    # the run reached; the venue's numbered events as the store holds them;
+    # how many restarts; and the store's records at the end.
+    engine_state: Mapping[str, Any] = field(default_factory=dict)
+    points: tuple[Point, ...] = ()
+    venue_events: tuple = ()
+    restarts: int = 0
+    records: tuple = ()
 
     def describe(self) -> str:
         """A plain-text account of the run, used as the message on a failed
@@ -223,6 +303,12 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     cost_model: CostModel | None = None,
     sizer: Sizer | None = None,
     instruments: Mapping[str, InstrumentSpec] | None = None,
+    store: Literal["none", "memory", "file"] = "none",
+    store_path: Path | None = None,
+    venue_journal: Path | None = None,
+    resume: bool = False,
+    deaths: Sequence[Death] = (),
+    at_point: Callable[[Point], None] | None = None,
 ) -> BacktestResult:
     """Stream `bars` through `strategy` and report what came out.
 
@@ -230,7 +316,14 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
     `final_equity` are the same number in a test that only cares about
     P&L. Nothing in the accounting depends on the starting balance --
     it is added to both sides.
+
+    PC.4c (NOT BUILT): `store` "memory" or "file" (with `store_path`) records
+    the run (spec §5.4); `deaths` kills and restarts it in this process;
+    `venue_journal` and `resume` let a second process resume a killed one;
+    `at_point` is told of every Point reached. "none" is today's loop.
     """
+    if store != "none" or store_path or venue_journal or resume or deaths or at_point:
+        raise NotImplementedError(NOT_BUILT)
     if not bars:
         raise ValueError("run_backtest needs at least one bar")
     specs = dict(instruments or {})
@@ -470,6 +563,12 @@ class SimVenue:
         self._portfolio = portfolio
         self._broker = broker
         self._last_close: dict[str, datetime] = {}
+
+    def submit_by_hand(self, order: Order) -> None:
+        """PC.4c (NOT BUILT): an order the engine never sent, as a person at
+        the terminal would place it. For the test that an unexplained ticket
+        halts a restart."""
+        raise NotImplementedError(NOT_BUILT)
 
     def tick(self, bar: Bar) -> VenueTick:
         portfolio, costs, broker = self._portfolio, self._costs, self._broker

@@ -1,13 +1,14 @@
 # Current State
 
-**Last session:** 2026-12-22 (**PC.3 complete**: stop execution, risk distance, stop-out
-rules; the operator's four stop figures matched; all thirteen breaks exact by name);
+**Last session:** 2026-12-23 (**PC.4c design and failing tests**, not built: see "PC.4c
+-- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
-2026-12-22.** **Next: PC.4** (persistent store, restartable harness) in three stages,
-PC.4a/b/c (plan approved 2026-12-22; PC.4a in progress), then PC.5 (exit);
+2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
+PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed 2026-12-23, failing
+tests written, NOT built**; then PC.5 (exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
@@ -583,6 +584,213 @@ checked; R12 a stop move retried within the same bar; R13 a saved close sent aft
 position is gone; R14 the cursor saved apart from its effects; R15 clearing a consumed
 target not saved; R16 an old opening order sent; R17 ids without the processed bar's
 symbol.
+
+### PC.4c — the restart: design (2026-12-23; spec v3.15 §5.3, §5.4). NOT BUILT
+
+**Status: design and failing tests only (commit "WIP PC.4c: design and failing tests").
+Nothing below is built.** Operator decisions of 2026-12-23 are items 1 and 2.
+
+**Words.** A *record* is one line in the store. A *death point* is a named place in the
+loop where the test kills the engine. *Downtime* is bars the venue goes through while the
+engine is dead. A *newer bar* is any bar, of any symbol, later in the processing order
+(close time, then the stated symbol order) than the one in question.
+
+**1. Operator decision: a decision with a stop move is saved in two steps.** First a
+`stop_move_attempt` record (the target, the new stop, the tickets), before any stop is
+sent. Then ONE `intent` record holding the outcome (per ticket: moved or rejected), the
+planned orders (status unsent) and every engine state change the decision made, saved
+before any order is sent. If the engine dies between the two, on restart it reads the
+true stops from the venue (each ticket's stop as the venue holds it now), sends the move
+to any ticket that does not show the new stop, and writes the `intent` record. It plans
+the orders only if no newer bar of any symbol has closed; otherwise it records the
+outcome with the orders skipped (`orders_skipped: true`). This is not a re-plan: no plan
+was ever saved for that decision.
+
+**2. A decision without a stop move is ONE `intent` record**, saved before sending.
+Every target the strategy returns gets exactly one `intent` record, including one that
+orders nothing (held, consumed, no bar yet, stop beyond entry): its notes and state
+changes are in it. No state change is ever saved in a different record from the orders
+it belongs to.
+
+**Record types.** PC.4b's two, plus seven. Every record is written, synced, then acted
+on.
+
+| Record | Holds | Written |
+|---|---|---|
+| `venue_event` (PC.4b) | cursor, the event (`fill`, with trigger `order` or `stop_loss`; or `entry_rejected`), and all its effects | once per venue event, in cursor order, before the engine decides anything that bar |
+| `stop_move_attempt` | intent id, processed bar, intent index, target, new stop, tickets | before the first stop is sent |
+| `intent` | intent id, processed bar, intent index, target, assessment, outcome, stop-move result (or none), notes (the engine's and the sizer's), effects, orders (status unsent), `orders_skipped` | before any of its orders is sent |
+| `order_sent` | client order id | after the venue accepted the submit |
+| `order_cancelled` | client order id, reason (`nothing_to_close` or `newer_bar`), effects | restart only, before moving on |
+| `watermark` | processed bar (symbol, close time, stream position) | after every target of the bar is recorded and every order sent; every bar, warm-up and target-less bars included |
+| `bar_skipped` | the bar after the watermark, and the newest closed bar | restart only, when a newer bar has closed |
+| `restart` | restart number, watermark, newest closed bar, the venue's last event number | first write of every restart |
+
+Order of records for one bar, uninterrupted: `venue_event` x (events of this bar) ->
+for each target: [`stop_move_attempt`] -> `intent` -> for each order: `order_sent` ->
+`watermark`.
+
+**3. Which record holds each kind of state.**
+
+| State | Record |
+|---|---|
+| Order status: unsent | the `intent` record listing the order |
+| sent | `order_sent` |
+| filled, and the ticket it filled | the fill's `venue_event` (effect `intent.order_status`) |
+| rejected (decision B) | the rejection's `venue_event` (effect `intent.order_status`, and the consumption) |
+| cancelled, with reason | `order_cancelled` (with its effect: target not fully applied) |
+| Venue events, their effects, the cursor | `venue_event`, one per event |
+| Stop-move outcome, `stop_rejected` note, moved flags, rejected move | the decision's `intent` record (the outcome record), NOT a `venue_event`: a stop move's result is the synchronous answer of the venue, not a numbered event (open case 6) |
+| The watermark | `watermark` |
+| Notes (`stopped_out`, `entry_rejected`, `stop_rejected`, `stop_beyond_entry`, `no_bar_yet`, the sizer's caps) | the `intent` record of the decision that wrote them |
+| Skipped bars | `bar_skipped`; bars missed while down are named by the `restart` record |
+| The target last applied per symbol | the `intent` record's effects (effect `engine.applied`); cleared from "sized it" by an `order_cancelled` |
+| Ticket -> intent links | the opening fill's `venue_event` (effect `engine.ticket_link`) |
+| Risk budget per order | the `intent` record's effects (as PC.4b) |
+| A stop-out's consumption | the `venue_event` of the symbol's FIRST stop fill in that bar (open case 8) |
+
+**4. Where the process can die.** "j" is the bar being processed. "No newer bar" and
+"newer bar" are the two restart columns. In every row the restart first opens the store,
+rebuilds the engine's state from it, writes a `restart` record and replays every venue
+event after the saved cursor (one `venue_event` each); only then does it touch an order.
+
+| Died after (death point) | Store holds | Venue holds | Restart, no newer bar | Restart, newer bar closed |
+|---|---|---|---|---|
+| `bar_start` (venue ticked j) | up to j-1's watermark | j's fills and stops done | replay j's events; decide j in full | replay; `bar_skipped` j; resume after the newest bar |
+| `event_recorded` n | j's events 1..n | all of j's events | replay the rest; decide j | replay the rest; skip j |
+| `attempt_recorded` | attempt, no outcome | no stop moved | read stops; send all moves; `intent` with orders; send them; decide j's later targets | read stops; send moves; `intent` with `orders_skipped`; skip j |
+| `stop_modified` m | attempt, no outcome | tickets 1..m moved or rejected | tickets showing the new stop count as moved; the move is sent to the rest; then as above | as above, orders skipped |
+| `intent_recorded` | intent, orders unsent | nothing of its orders | send them (all still valid: nothing changed); continue j | a close: sent if its position still holds all its lots, else `order_cancelled` `nothing_to_close`; an opening order: `order_cancelled` `newer_bar` if a newer bar of ITS symbol closed, else sent; skip j |
+| `order_submitted` n | order n unsent | order n queued (or filled or rejected, if a bar of its symbol passed) | resend n (the venue ignores a known id), `order_sent`; send the rest | its fill or rejection, if any, was replayed: nothing to send; otherwise as the row above |
+| `order_sent_recorded` n | n sent | n queued or done | send the rest | the rest as the `intent_recorded` row |
+| `bar_decided` | every intent of j | | decide j again finds every intent saved; `watermark` | skip j (its intents are all saved; their orders follow the rules) |
+| `watermark_recorded` | j's watermark | | continue with j+1 | `bar_skipped` j+1 (the store and venue are then exactly as at `bar_start` of j+1, so the rule is the same); j+2 to the newest are missed, named in `restart`; resume after the newest |
+| part-way through a write | a partial last line | | HALT, unfinished write (PC.4b); manual recovery | same |
+| after a failed sync | the record may be on disk | | a record found on disk counts as saved; its orders as unsent (PC.4b item 4) | same |
+| **during a restart**: `restart_opened` | nothing new | | the next restart starts again | same |
+| `restart_recorded` | + `restart` | | the next restart writes `restart` 2 and goes on | same |
+| `restart_event_recorded` n | events to n | | replays the rest | same |
+| `restart_stop_modified` m, `restart_outcome_recorded` | as `stop_modified`, `intent_recorded` | | as those rows | as those rows |
+| `restart_bar_skipped` | + `bar_skipped` | | (not reached) | not skipped twice; goes on |
+| `restart_order_cancelled` n | + cancel n | | (not reached) | n is never sent; goes on |
+| `restart_order_submitted` n, `restart_order_sent_recorded` n | | | as `order_submitted`, `order_sent_recorded` | same |
+| `restart_done` | all resolved | | the next restart finds nothing to resolve; finishes j | resumes after the newest |
+| **dying twice**, anywhere after a restart | | | every row above again; restart 2 starts from whatever restart 1 saved | same |
+
+Every row's restart then: checks that every ticket the venue holds is linked to an intent
+(a fill of one of its orders) -- **an unexplained ticket, or a fill for an order the store
+does not know, HALTS** before anything is sent (spec §5.3 step 4); then resolves an
+attempt without an outcome; then writes `bar_skipped` if a newer bar has closed; then
+resolves saved unsent orders, intents in record order, each intent's orders in plan
+order; then finishes bar j (no newer bar) or resumes with the first bar after the newest
+(newer bar). Bars missed while down are fed to the features (warm-up) and to each
+symbol's latest bar, but never decided.
+
+**5. held_before and before_stops, worked out by the engine.** The engine keeps its own
+ticket ledger: a `Portfolio` fed ONLY the fill events it has applied, in cursor order (no
+marks, no financing; those are the venue's). It is rebuilt on restart by replaying the
+stored `venue_event` fills, never from the venue. Just before applying an event, that
+ledger IS the account as it stood before the event: `held_before` for a fill is the
+ticket's lots there, `before_stops` for a stop fill is the ticket's position (lots and
+cost) there. The venue already applies fills before stops within a bar, and numbers its
+events in that order, so the ledger before each event is exact. **`VenueTick.held_before`
+and `VenueTick.before_stops` are removed when PC.4c is built, not now** (the existing tests
+keep passing on them until then).
+
+**6. Identity and uncommitted code** (PC.4b rules, now in spec §5.4): the manifest records
+every config file as (name, SHA-256), and the strategy package's name, commit and dirty
+flag; any change changes the identity hash in the store's header, and a resume under
+another identity halts. A file store is refused when the engine or the strategy package
+has uncommitted changes; the memory store is allowed. A record whose sync failed may still
+be on disk; found on resume, it counts as saved and its orders as unsent.
+
+**How the tests kill the engine.** In one process: a run takes `deaths`, each a
+`Point(name, bar_index, occurrence, restart)` and a downtime in bars. At the point the
+engine raises `Killed`; the store is closed as a dead process's would be; the venue (which
+survives) goes through the downtime bars alone; a NEW engine is made from fresh copies of
+the strategy, sizer and cost model taken before the run started, and restarts from the
+file store. Only `ScriptedTargets` (keyed by bar time, pure) is restart-safe: the existing
+counter-based test strategies stay in uninterrupted runs. In a separate process: the
+child runs to a named point, prints it and waits; the test kills it (TerminateProcess),
+then starts a second child that resumes.
+
+**Open cases, with recommendations (operator to decide).**
+1. **Test runs and the dirty-code refusal.** `store_for_run` refuses a file store when the
+   tree has uncommitted changes, which is every test run during a build. Recommend: the
+   harness creates the file store directly with a fixed test identity; only real runs
+   (the orchestrator) go through `store_for_run`.
+2. **The separate-process test needs the simulated venue to outlive the process.**
+   Recommend: `SimVenue` keeps its own journal (its inputs: bars ticked, orders received,
+   stop moves), a file separate from the engine's store and never read by the engine; a
+   new process rebuilds the venue from it, as a broker's server would still be there.
+   This is not break R10 (the engine rebuilding the venue from its own store).
+3. **"Newer" for two symbols closing at the same instant.** Recommend: by processing order
+   (close time, then the stated symbol order), as the watermark pair already is.
+4. **A saved close that can now close only part of its lots** (live: a partial stop fill;
+   impossible in the backtest, where stops close whole tickets). Recommend: cancel it with
+   a reason rather than shrink it (shrinking is a re-plan); the next decision re-plans.
+5. **A netting order through zero (no stop) both closes and opens.** Recommend: treated as
+   opening for the newer-bar rule, so cancelled whole; a flip with a stop is already two
+   orders.
+6. **A stop move's result is not a numbered venue event.** MT5 answers a modify at once and
+   keeps no rejected modify in its history, so after a death the engine cannot see a
+   rejection, only the stops. Recommend: read the stops and resend the move where the new
+   stop is missing; a resent rejected move is rejected again. The venue may then hold two
+   rejections where the engine records one outcome; the run's `rejections` are the
+   engine's (from the store).
+7. **Orders skipped after an attempt** (newer bar): the venue's stops are recorded as in
+   force, but the target is NOT recorded as having sized the position, so a restated
+   identical target is sized again rather than held.
+8. **Several tickets stopped in one bar consume the target once**, in the record of the
+   symbol's first stop fill of the bar: consuming twice would drop operator decision 3's
+   rejected targets (the second call finds them already taken).
+9. **Live: events arriving between attempt and outcome** (a stop-out while moving stops).
+   Not in the backtest. Recommend for phase 7: the outcome record holds only the stop-move
+   result; other events go in their own records at the next poll.
+10. **The sizer's notes** (cap, below minimum) are saved in the `intent` record, and the
+    run's notes come from the store; the sizer's own list does not survive a restart.
+11. **Missed bars**: one `restart` record names the range; one `bar_skipped` only for the
+    bar after the watermark.
+12. **Downtime past the end of the data** is cut at the end; the restart still happens.
+13. **A watermark record on every bar**, warm-up included: about 0.4 ms each on this
+    laptop (PC.4b), 0.4 s per 1,000 bars.
+14. **An unknown pending order at the venue** (not only a position): halt as well.
+15. **Live: a sent order the venue no longer has, with no fill or rejection** (expired,
+    cancelled by the venue): phase 7.
+
+**Tests written 2026-12-23, shown failing against stubs.** Suite: **163 failed, 997 passed,
+1 skipped** (the symbolic-link test, as before). **Every one of the 163 fails for one
+reason: "PC.4c ... not built yet"** (checked from the JUnit report, not by eye). Every test
+that passed before still passes (978 + 19, below); no expected value was changed.
+- `tests/golden/test_restart.py`, 40 (all failing), both modes: the scenario reaches every
+  case; every death point and every bar is reached; the record order of every bar; which
+  record holds each kind of state; killed at EVERY point, no downtime, equal to the
+  uninterrupted run (fills, orders, notes, stop-outs, rejections, equity, final engine
+  state); every point with one bar and with three bars of downtime (each venue event
+  once, no close opens or overshoots, no opening order fills late, no cancelled order
+  fills, every position holds the engine's stop); killed again at every restart step,
+  with no downtime and with three bars; killed twice in the main loop; an intent of
+  several orders resent unchanged; a saved close cancelled after its position was
+  stopped while down; an old opening order cancelled and its target sized again; a stop
+  move attempt without an outcome, with and without a newer bar; a move that reached only
+  some tickets completed; a bar finished or skipped; missed bars never decided; an
+  unexplained ticket halts before anything is sent; one real process killed
+  (TerminateProcess) at two points and resumed in a second process.
+- `tests/unit/test_scripted_targets.py`, 9 (all failing).
+- `tests/golden/conftest.py`: every golden test in a module that uses `run_backtest` runs a
+  second time through a FILE store ("file_store"), asserting exactly what it asserts
+  today: 133 copies, 114 failing (they run a backtest), 19 passing (they never call
+  `run_backtest`: fixture checks, `merge_bars` checks, lot tables).
+- Stubs: `tests/golden/harness.py` (`Point`, `Death`, `Killed`, `UnexplainedPositionError`,
+  `DEATH_POINTS`, `RESTART_STEPS`, `run_backtest`'s new options, `SimVenue.submit_by_hand`,
+  new `BacktestResult` fields); `src/engine/strategies/reference/scripted.py`. Shared
+  scenario `tests/golden/restart_scenario.py` (checked against today's loop with a scratch
+  bar-keyed strategy: every case happens, both modes, final equity 99300.0000000); child
+  `tests/golden/restart_child.py`. Nothing written in `tests/properties/`.
+- **Cost when built, estimated:** the every-restart-step loops are roughly 150 death points
+  x 8 restart steps, per mode and downtime: some thousands of runs of 22 bars with ~100
+  synced records each, several minutes. To be measured and reported at the build.
+- **Breaks R1-R17: predictions to be written after the build, before any run.**
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

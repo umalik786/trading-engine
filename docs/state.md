@@ -1,14 +1,15 @@
 # Current State
 
-**Last session:** 2026-12-23 (**PC.4c design and failing tests**, not built: see "PC.4c
--- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
+**Last session:** 2026-12-23 (**PC.4c designed, then BUILT (WIP)**: operator decisions
+A-F, 1201 passed, 1 failed awaiting the operator, breaks predicted not run; see "PC.4c --
+the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
 2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
-PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed 2026-12-23, failing
-tests written, NOT built**; then PC.5 (exit);
+PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed and built 2026-12-23,
+WIP: one test awaiting the operator, breaks R1-R23 predicted, not run**; then PC.5 (exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
@@ -791,6 +792,163 @@ that passed before still passes (978 + 19, below); no expected value was changed
   x 8 restart steps, per mode and downtime: some thousands of runs of 22 bars with ~100
   synced records each, several minutes. To be measured and reported at the build.
 - **Breaks R1-R17: predictions to be written after the build, before any run.**
+
+**Design reviewed 2026-12-23 (operator, on GitHub). Open cases 1-3 and 6-15 approved as
+recommended. Cases 4 and 5 replaced by D and C below.**
+
+**Operator decisions, 2026-12-23 (spec v3.16):**
+- **A. Attempt saved, no outcome, and the position stopped while down:** the stop-out
+  consumes BOTH the old target and the attempted one, whichever stop was hit. Tickets no
+  longer at the venue are recorded `gone` and never sent. The stop-out counts as
+  `stop_moved`. (Built: while an attempt is pending, each stop fill of its symbol first
+  flags the ticket moved, and adds the attempted target to the consumed pairs.)
+- **B. Attempt saved, no outcome, and a newer bar has closed:** finish the move only where
+  it tightens the stop or adds one. Never send a loosening move. Tickets already loosened
+  are moved back to the old stop; if the venue refuses that, it is recorded (an `intent`
+  record with outcome `restore_refused`) and the run halts. Per-ticket results: `moved`,
+  `gone`, `not_sent`, `restored`, `rejected`.
+- **C (replaces open case 5). A netting flip is ALWAYS two orders, close then open, with
+  or without a stop.** Every test whose expected ORDER LIST changes is listed in the build
+  record; no price, lot, fee, P&L or equity figure may change.
+- **D (replaces open case 4). A saved close that could close only part of its lots halts
+  the backtest** (`PartialCloseError`). **For phase 7, recorded as a decision: live,
+  reducing exposure must not simply be dropped** -- the rule there is still to be written.
+  In the backtest it cannot arise from the venue's own behaviour (stops close whole
+  tickets), so it is tested on the restart's close check directly.
+- **E. When a restart is resolved, every venue ticket's stop must equal the engine's stop
+  in force for its symbol; otherwise halt (`StopMismatchError`) before deciding anything
+  new.**
+- **F. The venue's journal is written (and synced) before the venue answers the engine.**
+
+**More tests (operator), both modes:** A and B (the new stop hit while down, the old stop
+hit while down, some tickets moved, a loosening move after a newer bar, a refused restore);
+a strategy returning TWO targets on one bar, killed at every point; the kill-everywhere
+scenario with spread, slippage, commission and swap on; a strategy reading a moving
+average, killed at every bar, its feature values equal at every decision (the harness
+takes `features=`); both modes end with the same net lots and equity under the same death
+and downtime, at every point both modes share; rule E and "no consumed target re-entered"
+after every restart; the memory store equals the file store and refuses deaths and resume.
+New file `tests/golden/test_restart_decisions.py` (40); the real-process test gained a third
+kill point, `order_submitted:10:0` (+2). **Shown failing before the build: 205 failed, 997
+passed, 1 skipped** -- every new test "not built yet", except decision F's, which failed
+on `SimVenue.create` not existing yet.
+
+**PC.4c BUILT 2026-12-23 (WIP, breaks pending).** In `tests/golden/harness.py`: `_Engine`
+(one life of the engine: every state change a record, written before anything that
+depends on it, then absorbed, so its bookkeeping is always what the records say; the book
+and stop accounts report into a buffer the next record carries), `_Run` (points, deaths),
+the restart (rebuild, `restart` record, events, unexplained check, attempts by decisions
+A/B, `bar_skipped`, saved orders by D and the newer-bar rule, rule E, then finish or
+resume), `SimVenue` with numbered events, `create`/`reopen` and a journal written before it
+answers (F), `saved_close_action` (D). Every run now goes through a store ("none" and
+"memory" in memory). **The `VenueTick` snapshots are removed**: the engine's own ledger
+of applied fills gives the positions before each fill and stop. `PositionBook`:
+`forget_sizing`, `record_stop_only`; decision C in `plan`. `ScriptedTargets` built.
+- **Suite: 1201 passed, 1 failed, 1 skipped.** The one failure is NOT fixed, because the fix
+  would be changing an expected value (operator's rule): `test_each_kind_of_state_is_in_the_record_
+  the_design_names[hedging]` expects gold t3's rejected stop move to show BOTH tickets
+  `rejected`; the engine sends nothing after the first refusal (PC.3 behaviour, unchanged),
+  so the second ticket is `not_sent`. Awaiting the operator: change the expectation, or
+  send the move to every ticket after a refusal (which changes PC.3 behaviour).
+- **Time:** whole suite 5 min 54 s (was about 13 s); `test_restart.py` 3 min 29 s (the
+  restart-step loops 26-41 s each), `test_restart_decisions.py` 2 min 7 s.
+- **Expected values changed (all decision C, order lists only, no figure):**
+  `tests/golden/test_position_modes_wiring.py` netting `EXPECTED_ORDERS` (sell 0.30 -> sell
+  0.10, sell 0.20) and its docstring's netting lines; `tests/unit/test_position_book.py`
+  `test_a_flip_is_one_order_through_zero` -> `test_a_flip_is_two_orders_close_then_open`
+  (sell 0.70 -> sell 0.50, sell 0.20) and `test_a_netting_flip_without_a_stop_is_still_one_
+  order` -> `..._is_two_orders_too` (the same). Every other test of every phase passed
+  unchanged, through the memory store and through the file store.
+- **Two checks of last commit's restart tests corrected (not expected figures):** (1)
+  "no position left without its stop" now compares the venue's stop with the engine's
+  (it required a stop to exist, which the no-stop moving-average fixture cannot meet);
+  (2) "an opening order never fills late" now means the first bar of its symbol after the
+  deciding bar IN THE PROCESSING ORDER (the venue's fill rule), not by clock time.
+- **Found: a target decided on one symbol's bar fills on the other symbol's bar of the
+  same instant, which OPENED before the decision** (the two-target test; gold decides
+  EURUSD at 10:30, it fills at EURUSD's 10:15 open). Not new and not the restart's: it is the
+  orchestrator item "mark every bar sharing a close time before any decision". Raised for
+  the operator.
+- **Rule E as built:** a ticket that a pending close will close in full is not compared
+  (between a flip's orders the old tickets still carry the old stop while the engine's
+  stop in force is already the new target's; comparing them would halt a sound restart).
+  Operator to confirm.
+
+**Breaks -- predictions written 2026-12-23 BEFORE any run; NOT run.** Counted against the
+build above (the one failing test left out). Names: TR = tests/golden/test_restart.py, TD =
+tests/golden/test_restart_decisions.py; h/n = hedging/netting; "x2" = both modes.
+- **R1 restart re-plans saved intents** (`_process_bar`: the "already saved" skip removed,
+  so a finished bar decides its targets again): **24** -- TR
+  test_killed_at_every_point_without_downtime x2, test_killed_again_at_every_restart_step
+  [no-downtime] x2, test_killed_twice_in_the_main_loop x2, test_an_intent_of_several_orders
+  x2, test_a_stop_move_attempt_without_an_outcome x2, test_a_stop_move_that_reached_only_
+  some_tickets x2, test_a_real_process_killed x6; TD test_two_targets x2, test_the_scenario_
+  with_costs_killed_at_every_point[no-downtime] x2, test_a_rolling_feature x2. (A re-decided
+  intent overwrites the saved one with an empty plan, the pending orders counting as held.)
+- **R2 store not reloaded** (`restart`: the rebuild loop skipped): **61** -- every TR
+  restart test (no-downtime x2, downtime x4, restart steps x4, twice x2, several orders x2,
+  saved close x2, old opening order x2, attempt x2, some tickets x2, bar finished x2, missed
+  bars x2, unexplained ticket x2 -- halts on the first known fill, wrong message --, real
+  process x6 = 34); TD A new stop x2, A old stop x2, A and B x2, B undone x2, B never sent
+  x2, B refused x2, E x2, two targets x2, costs loop x6, rolling feature x2, both modes x3
+  (= 27). Still passing: every uninterrupted test, the D close checks, F, the memory tests.
+- **R3 cursor not saved** (`restart`: the cursor set to 0 after the rebuild, so every
+  event is replayed): **48** -- under hedging a replayed opening fill of an open ticket
+  raises in the ledger; under netting the ledger doubles and the cursor runs 1..N, 1.. .
+  TR: no-downtime x2, downtime x4, restart steps x4, twice x2, several orders x2,
+  attempt x2, some tickets x2, real process x6; and [hedging] only: saved close, old
+  opening order, bar finished, missed bars, unexplained ticket (= 29). TD [hedging] only:
+  A new, A old, A and B, B undone, B never sent, B refused, E, rolling feature (8); both
+  modes: two targets x2, costs loop x6, both modes x3 (= 19). LOW CONFIDENCE: the netting
+  copies of the named tests predicted to pass, the rolling feature's above all.
+- **R4 intent written after submitting** (`finish` submits the orders before writing the
+  intent record): **8** -- TR test_killed_at_every_point_with_downtime[several-bars] x2
+  (no opening order is ever left unsent, so the newer-bar coverage check finds none),
+  test_killed_again_at_every_restart_step[several-bars] x2 (`restart_order_cancelled` never
+  reached), old opening order x2, saved close x2 (already at the venue: it fills before the
+  stop). No uninterrupted test can see it.
+- **R10 venue rebuilt on restart** (the restart's reads -- unexplained check, attempts after
+  a newer bar, saved closes, rule E -- take positions from the engine's ledger, which has no
+  stops, instead of asking the venue): **46** -- TR no-downtime x2, downtime x4, restart
+  steps x4, twice x2, several orders x2, attempt x2, some tickets x2, bar finished x2,
+  missed bars x2, real process x6 (= 28; saved close, old opening order and unexplained
+  ticket pass); TD A and B [hedging], B undone x2, B never sent x2, B refused x2 (halts on
+  E instead), two targets x2, costs loop x6, both modes x3 (= 18; A new, A old, E and the
+  rolling feature pass).
+- **R12 a stop move retried within the same bar** (a finished bar decides again a target
+  whose move was rejected): **10** -- TR no-downtime x2, restart steps[no-downtime] x2,
+  twice x2; TD two targets x2, costs loop[no-downtime] x2.
+- **R13 a saved close sent after its position is gone** (`_resolve_saved_orders` sends
+  every close unchecked): **2** -- TR test_a_saved_close_whose_position_was_stopped x2
+  (netting opens a short; hedging names a ticket that is gone and the venue raises). The
+  D checks call the function directly and pass.
+- **R14 the cursor saved apart from its effects** (the venue_event written with no
+  effects, then an `engine_change` record with them; the point after both): **3** -- TR
+  test_the_records_of_every_bar_follow_the_design_order x2, test_each_kind_of_state[netting]
+  (the hedging copy already fails). No death point falls between the two records, so no
+  restart test can see the split -- recorded as a gap.
+- **R16 an old opening order sent** (the newer-bar cancel removed): **10** -- TR old opening
+  order x2, downtime[several-bars] x2, restart steps[several-bars] x2; TD two targets x2
+  (its EURUSD orders, decided on gold's bar, are late after one bar of downtime), costs
+  loop[several-bars] x2.
+- **R17 ids without the processed bar's symbol** (the pre-PC.4a id): **38** -- now a repeated
+  id means "already decided", so the second bar at an instant SKIPS its decisions:
+  tests/golden/test_intent_ids.py both tests x2 modes x2 wirings (8); test_basket_wiring
+  TestPnlBySymbol::test_each_leg_is_its_own_buy_and_hold[+1, -1] x2 wirings (4);
+  test_phase3_exit_vs_hand_figures::test_the_basket_matches[long, short] x2 wirings (4);
+  test_stop_wiring test_one_symbols_bar_never_triggers_another_symbols_stop,
+  test_adding_a_stop_..._is_refused, test_changing_direction_..._is_refused,
+  test_changing_a_stop_..._is_refused, test_a_pending_close_is_not_an_opening_order, each x2
+  modes x2 wirings (20); TR test_the_scenario_reaches_every_case x2 (it finds orders by
+  "@"). Predicted to pass: the legs-sum test, the phase 3 fixture check, the sizer wiring
+  two-metal tests (same orders, a bar later).
+- **R21 the attempted target not consumed after a stop-out** (decision A's extra pair
+  dropped): **6** -- TD A new stop x2, A old stop x2, A and B x2. No loop has a stop-out
+  while an attempt is unresolved.
+- **R22 a loosening move sent after a newer bar** (`tightens` always true): **6** -- TD B
+  undone x2, B never sent x2, B refused x2 (no halt).
+- **R23 the feature warm-up skipped on restart** (features not fed on restart; deciding
+  bars still are): **2** -- TD test_a_rolling_feature x2.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

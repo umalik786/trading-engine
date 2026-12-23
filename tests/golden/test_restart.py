@@ -33,15 +33,13 @@ import restart_scenario as sc
 from harness import (
     DEATH_POINTS,
     RESTART_STEPS,
-    BacktestResult,
     Death,
     Point,
     UnexplainedPositionError,
     merge_bars,
 )
 
-from engine.core.portfolio import Portfolio
-from engine.core.types import Bar, Order, PositionMode
+from engine.core.types import Order, PositionMode
 from engine.persistence.state_store import FileStateStore
 from engine.strategies.reference.scripted import ScriptedTargets
 
@@ -56,103 +54,17 @@ def paths(tmp_path: Path) -> sc.StorePaths:
     return sc.StorePaths(tmp_path)
 
 
-# --- helpers --------------------------------------------------------------------
+# --- helpers (shared, in restart_scenario.py) ----------------------------------
 
-
-def _of(result: BacktestResult, kind: str) -> list[Any]:
-    return [record for record in result.records if record.type == kind]
-
-
-def _intents(result: BacktestResult) -> list[Any]:
-    return _of(result, "intent")
-
-
-def _intent_at(result: BacktestResult, position: int, index: int = 0) -> Any:
-    found = [
-        r
-        for r in _intents(result)
-        if r.data["bar"]["position"] == position and r.data["index"] == index
-    ]
-    assert len(found) == 1, f"intent records for bar {position}, target {index}: {found}"
-    return found[0]
-
-
-def _consumed_by(effect: dict[str, Any]) -> str | None:
-    if effect["op"] != "book.symbol" or effect["state"] is None:
-        return None
-    return (effect["state"]["consumed"] or {}).get("by")
-
-
-def _kill_points(result: BacktestResult) -> list[Point]:
-    return [p for p in result.points if p.name in DEATH_POINTS and p.restart == 0]
-
-
-def _diff(got: dict[str, Any], expected: dict[str, Any]) -> list[str]:
-    return [key for key in expected if got.get(key) != expected[key]]
-
-
-def _report(failures: list[tuple]) -> str:
-    shown = "\n".join(f"  {item}" for item in failures[:20])
-    return f"{len(failures)} failing case(s), first {min(20, len(failures))}:\n{shown}"
-
-
-def _order_kinds(result: BacktestResult) -> dict[str, dict[str, Any]]:
-    """client order id -> the order as its intent record saved it, plus the
-    decision's processed bar."""
-    out = {}
-    for record in _intents(result):
-        for order in record.data["orders"]:
-            out[order["client_order_id"]] = {**order, "decided": record.data["bar"]}
-    return out
-
-
-def _problems_after_downtime(
-    result: BacktestResult, bars: list[Bar], mode: PositionMode
-) -> list[str]:
-    """The properties a run with downtime must keep (operator, 2026-12-23)."""
-    problems = []
-    # Each venue event applied exactly once, in order.
-    events = _of(result, "venue_event")
-    if [r.data["cursor"] for r in events] != list(range(1, len(result.venue_events) + 1)):
-        problems.append("venue cursors are not exactly 1..N")
-    if [r.data["event"] for r in events] != list(result.venue_events):
-        problems.append("the recorded events differ from the venue's")
-    kinds = _order_kinds(result)
-    # No saved close ever opens a position: replay the fills in order.
-    ledger = Portfolio(starting_balance=D(0), contract_sizes=sc.SIZES, position_mode=mode)
-    for fill in result.fills:
-        order = kinds.get(fill.client_order_id)
-        if order is not None and order["kind"] == "close":
-            held = ledger.positions().get(fill.ticket)
-            if (
-                held is None
-                or (held.quantity > 0) == (fill.quantity > 0)
-                or abs(fill.quantity) > abs(held.quantity)
-            ):
-                problems.append(f"close {fill.client_order_id} opened or overshot ({fill})")
-        ledger.apply_fill(fill)
-    # Old opening orders never fill late: an opening fill is at the first bar
-    # of its symbol opening at or after the decision's close.
-    for fill in result.fills:
-        order = kinds.get(fill.client_order_id)
-        if order is None or order["kind"] != "open":
-            continue
-        decided = order["decided"]["ts_close"]
-        first = min(b.ts_open for b in bars if b.symbol == fill.symbol and b.ts_open >= decided)
-        if fill.ts != first:
-            problems.append(f"opening order {fill.client_order_id} filled late, at {fill.ts}")
-    # A cancelled order never fills.
-    filled = {f.client_order_id for f in result.fills}
-    for record in _of(result, "order_cancelled"):
-        if record.data["client_order_id"] in filled:
-            problems.append(f"cancelled order {record.data['client_order_id']} filled")
-    # No position left without its stop.
-    book = result.engine_state["book"]
-    for position in result.final_positions:
-        stop = book.get(position.symbol, {}).get("stop")
-        if position.stop_loss is None or position.stop_loss != stop:
-            problems.append(f"{position.ticket} holds stop {position.stop_loss}, the engine {stop}")
-    return problems
+_of = sc.of
+_intents = sc.intents
+_intent_at = sc.intent_at
+_consumed_by = sc.consumed_by
+_kill_points = sc.kill_points
+_diff = sc.diff
+_report = sc.report
+_order_kinds = sc.order_kinds
+_problems_after_downtime = sc.problems_after_downtime
 
 
 # --- the scenario itself ----------------------------------------------------------
@@ -306,6 +218,8 @@ def test_killed_at_every_point_without_downtime_equals_the_uninterrupted_run(
             failures.append((point, f"{result.restarts} restarts"))
         elif differ := _diff(sc.comparable(result), expected):
             failures.append((point, differ))
+        elif problems := sc.problems_after_restart(result):
+            failures.append((point, problems))
     assert len(_kill_points(base)) > BARS
     assert not failures, _report(failures)
 
@@ -622,7 +536,9 @@ def _first_line(process: subprocess.Popen, timeout: float) -> str:
     return line[0] if line else ""
 
 
-@pytest.mark.parametrize("stop_at", ["intent_recorded:10:0", "stop_modified:4:0"])
+@pytest.mark.parametrize(
+    "stop_at", ["intent_recorded:10:0", "stop_modified:4:0", "order_submitted:10:0"]
+)
 @pytest.mark.parametrize("mode", MODES)
 def test_a_real_process_killed_resumes_to_the_uninterrupted_result(
     mode: PositionMode, stop_at: str, tmp_path: Path

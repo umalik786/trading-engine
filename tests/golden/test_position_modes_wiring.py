@@ -20,15 +20,17 @@ Hand figures (contract size 100), hedging, per ticket:
 Netting, average cost:
     0.50 held at cost 0.30 x 2000 + 0.20 x 2010 = 1002.00
     sell 0.40 @ 2020: 808.00 - 1002.00 x 0.40/0.50 (801.60) = 6.40 -> 640
-    sell 0.30 @ 2015: closes 0.10 (201.50 - 200.40 = 1.10 -> 110),
-                      opens 0.20 short @ 2015
+    sell 0.10 @ 2015: closes 0.10 (201.50 - 200.40 = 1.10 -> 110)
+    sell 0.20 @ 2015: opens 0.20 short @ 2015 (the flip is two orders, close
+                      then open, since v3.16, operator decision C; until then
+                      one order of 0.30 through zero, with the same figures)
     buy 0.20 @ 2005:  (2015 - 2005) x 0.20 x 100 = 200
                                                                      total   950
 Same total, as §2.10 requires; the orders differ, and that is the point.
 
 COMMISSION (PC.2). Lots that OPEN: hedging 0.30 + 0.20 + 0.20 (ticket 3)
 = 0.70, every close opening nothing; netting 0.30 + 0.20 + 0.20 (the
-opening part of the 0.30 flip; its other 0.10 closes) = 0.70. Lots traded:
+flip's opening order; its closing order of 0.10 opens nothing) = 0.70. Lots traded:
 1.40 under both. So a round turn of 7.00 per lot on the opening part,
 0.70 x 7.00 = 4.90, and a per-side 3.50 on every lot, 1.40 x 3.50 = 4.90,
 both give 950.00 - 4.90 = 945.10, under either mode.
@@ -71,7 +73,8 @@ EXPECTED_ORDERS: Mapping[PositionMode, list[tuple]] = {
         ("buy", D("0.30"), None),
         ("buy", D("0.20"), None),
         ("sell", D("0.40"), None),
-        ("sell", D("0.30"), None),
+        ("sell", D("0.10"), None),  # the flip: two orders since v3.16 (decision C)
+        ("sell", D("0.20"), None),
         ("buy", D("0.20"), None),
     ],
 }

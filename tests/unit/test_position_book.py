@@ -87,10 +87,11 @@ class TestNetting:
         book = _book("netting", ("0.30", ""), ("0.20", ""))
         assert _plan(book, "0.10") == [("sell", D("0.40"), None)]
 
-    def test_a_flip_is_one_order_through_zero(self) -> None:
+    def test_a_flip_is_two_orders_close_then_open(self) -> None:
         book = _book("netting", ("0.30", ""), ("0.20", ""))
-        # 0.50 long to 0.20 short: sell 0.70 in one order
-        assert _plan(book, "-0.20") == [("sell", D("0.70"), None)]
+        # 0.50 long to 0.20 short: sell 0.50, then sell 0.20 (v3.16, decision C;
+        # until then one order of 0.70 through zero)
+        assert _plan(book, "-0.20") == [("sell", D("0.50"), None), ("sell", D("0.20"), None)]
 
     def test_already_there_plans_nothing(self) -> None:
         book = _book("netting", ("0.30", ""), ("0.20", ""))
@@ -489,9 +490,13 @@ class TestPlannedStops:
             ("sell", D("0.20"), None, D("2010")),
         ]
 
-    def test_a_netting_flip_without_a_stop_is_still_one_order(self) -> None:
+    def test_a_netting_flip_without_a_stop_is_two_orders_too(self) -> None:
+        """v3.16 (operator decision C): until then one order of 0.70."""
         book = _book("netting", ("0.30", ""), ("0.20", ""))
-        assert _plan_stops(book, "-0.20", None) == [("sell", D("0.70"), None, None)]
+        assert _plan_stops(book, "-0.20", None) == [
+            ("sell", D("0.50"), None, None),
+            ("sell", D("0.20"), None, None),
+        ]
 
 
 # --- PC.3 fixes (operator, 2026-12-22) ----------------------------------------

@@ -123,6 +123,21 @@ class PositionBook:
         self._rejected.pop(target.symbol, None)
         self._report(target.symbol)
 
+    def forget_sizing(self, symbol: str) -> None:
+        """The target that sized `symbol` no longer counts as applied (PC.4c):
+        its opening order was cancelled on restart, so a restated identical
+        target is sized again rather than held. The stop in force stays."""
+        self._sized_by.pop(symbol, None)
+        self._report(symbol)
+
+    def record_stop_only(self, symbol: str, stop: Decimal | None) -> None:
+        """Record `stop` as the one in force without counting its target as
+        having sized the position (PC.4c, open case 7): a stop move finished
+        on restart after a newer bar, its orders skipped."""
+        self._stops[symbol] = stop
+        self._sized_by.pop(symbol, None)
+        self._report(symbol)
+
     def record_rejected_stop(self, target: TargetPosition) -> None:
         """Remember a target whose stop move the venue rejected (case 4). If
         the OLD stop is then hit, the stop-out consumes this target too
@@ -308,9 +323,11 @@ class PositionBook:
         """The orders that move held-plus-pending lots in `symbol` to
         `target_quantity`, in the order they must be submitted (closes
         first). Empty if already there. `stop_loss` (PC.3) rides on every
-        order that OPENS or adds, never on a close. Under netting a flip
-        into a target with a stop is two orders, close then open (v3.13),
-        so a decision-B rejection of the open leaves the account flat."""
+        order that OPENS or adds, never on a close. Under netting a flip is
+        two orders, close then open: since v3.13 into a target with a stop
+        (so a decision-B rejection of the open leaves the account flat), and
+        since v3.16 always (operator decision C, 2026-12-23), so that no
+        saved order both closes and opens (PC.4c restart rules)."""
         pending = [order for order in pending_orders if order.symbol == symbol]
         committed = self.net_quantity(symbol) + sum(
             (_signed(order) for order in pending), Decimal(0)
@@ -323,7 +340,7 @@ class PositionBook:
                 and target_quantity != 0
                 and ((target_quantity > 0) != (committed > 0))
             )
-            if flipping and stop_loss is not None:
+            if flipping:  # always two orders (v3.16, operator decision C)
                 legs = [(-committed, None), (target_quantity, None)]
             else:
                 legs = [(target_quantity - committed, None)]

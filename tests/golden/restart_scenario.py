@@ -48,9 +48,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from harness import BacktestResult, merge_bars, run_backtest
+from harness import (
+    DEATH_POINTS,
+    TEST_IDENTITY,  # noqa: F401 -- re-exported for the tests
+    BacktestResult,
+    Point,
+    merge_bars,
+    run_backtest,
+)
 
 from engine.core.instruments import InstrumentSpec
+from engine.core.portfolio import Portfolio
 from engine.core.types import Bar, PositionMode, TargetPosition
 from engine.costs.zero import ZeroCostModel
 from engine.sizing.equity import EquitySizer, SizingConfig
@@ -79,7 +87,7 @@ SPECS = {
 START = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
 WIDTH = timedelta(minutes=15)
 BALANCE = Decimal("100000.00")
-TEST_IDENTITY = "c4" * 32  # open case 1: a fixed identity for test stores
+# TEST_IDENTITY (from the harness): open case 1, a fixed identity for test stores
 
 GOLD_ROWS: list[Any] = [
     *["2000"] * 6,
@@ -122,7 +130,7 @@ EUR_SCRIPT = {
 }
 
 
-def bar(symbol: str, k: int, row: Any) -> Bar:
+def bar(symbol: str, k: int, row: Any, spread: str = "0") -> Bar:
     o, h, lo, c = (row,) * 4 if isinstance(row, str) else row
     return Bar(
         symbol=symbol,
@@ -134,7 +142,7 @@ def bar(symbol: str, k: int, row: Any) -> Bar:
         close=Decimal(c),
         volume=Decimal(1),
         is_final=True,
-        spread=Decimal(0),
+        spread=Decimal(spread),
     )
 
 
@@ -150,11 +158,11 @@ def target(symbol: str, kind: str, size: str, stop: str | None) -> TargetPositio
     )
 
 
-def bars() -> list[Bar]:
+def bars(gold_spread: str = "0", eur_spread: str = "0") -> list[Bar]:
     return merge_bars(
         {
-            GOLD: [bar(GOLD, k, row) for k, row in enumerate(GOLD_ROWS)],
-            EUR: [bar(EUR, k, row) for k, row in enumerate(EUR_ROWS)],
+            GOLD: [bar(GOLD, k, row, gold_spread) for k, row in enumerate(GOLD_ROWS)],
+            EUR: [bar(EUR, k, row, eur_spread) for k, row in enumerate(EUR_ROWS)],
         },
         ORDER,
     )
@@ -204,13 +212,15 @@ class StorePaths:
         return folder / "state.jsonl"
 
 
-def run(
+def run(  # noqa: PLR0913 -- one keyword per run setting a test varies
     mode: PositionMode,
-    store_path: Path,
+    store_path: Path | None,
     *,
     the_bars: list[Bar] | None = None,
     the_strategy: Any = None,
     sizer: Any = None,
+    cost_model: Any = None,
+    store: str = "file",
     **kwargs: Any,
 ) -> BacktestResult:
     """The scenario (or another fixture's bars and strategy) through the
@@ -222,9 +232,9 @@ def run(
         contract_sizes=SIZES,
         instruments=SPECS,
         starting_balance=BALANCE,
-        cost_model=ZeroCostModel(contract_sizes=SIZES),
+        cost_model=cost_model if cost_model is not None else ZeroCostModel(contract_sizes=SIZES),
         sizer=sizer if sizer is not None else ScenarioSizer(),
-        store="file",
+        store=store,
         store_path=store_path,
         **kwargs,
     )
@@ -256,3 +266,136 @@ def comparable_text(result: BacktestResult) -> str:
     """`comparable` as text, for comparing across processes. repr keeps every
     Decimal's exact form."""
     return json.dumps({key: repr(value) for key, value in comparable(result).items()}, indent=1)
+
+
+# --- checks shared by the restart tests ------------------------------------------
+
+
+def of(result: BacktestResult, kind: str) -> list[Any]:
+    return [record for record in result.records if record.type == kind]
+
+
+def intents(result: BacktestResult) -> list[Any]:
+    return of(result, "intent")
+
+
+def intent_at(result: BacktestResult, position: int, index: int = 0) -> Any:
+    found = [
+        r
+        for r in intents(result)
+        if r.data["bar"]["position"] == position and r.data["index"] == index
+    ]
+    assert len(found) == 1, f"intent records for bar {position}, target {index}: {found}"
+    return found[0]
+
+
+def consumed_by(effect: Mapping[str, Any]) -> str | None:
+    if effect["op"] != "book.symbol" or effect["state"] is None:
+        return None
+    return (effect["state"]["consumed"] or {}).get("by")
+
+
+def kill_points(result: BacktestResult) -> list[Point]:
+    return [p for p in result.points if p.name in DEATH_POINTS and p.restart == 0]
+
+
+def diff(got: Mapping[str, Any], expected: Mapping[str, Any]) -> list[str]:
+    return [key for key in expected if got.get(key) != expected[key]]
+
+
+def report(failures: list[tuple]) -> str:
+    shown = "\n".join(f"  {item}" for item in failures[:20])
+    return f"{len(failures)} failing case(s), first {min(20, len(failures))}:\n{shown}"
+
+
+def order_kinds(result: BacktestResult) -> dict[str, dict[str, Any]]:
+    """client order id -> the order as its intent record saved it, plus the
+    decision's processed bar."""
+    out = {}
+    for record in intents(result):
+        for order in record.data["orders"]:
+            out[order["client_order_id"]] = {**order, "decided": record.data["bar"]}
+    return out
+
+
+def problems_after_restart(result: BacktestResult) -> list[str]:
+    """Checked after EVERY restart, not only at the end (operator, test 6):
+    rule E -- every venue ticket's stop equals the engine's stop in force --
+    as the harness captured both when each restart was resolved; and no
+    consumed target ever re-entered, from the records."""
+    problems = []
+    for state in result.restart_states:
+        for ticket, (symbol, stop) in state["venue"].items():
+            if stop != state["engine"].get(symbol):
+                problems.append(
+                    f"restart {state['point']}: ticket {ticket} holds {stop}, "
+                    f"the engine {state['engine'].get(symbol)}"
+                )
+    consumed: dict[str, set] = {}
+    for record in result.records:
+        if record.type == "intent":
+            for order in record.data["orders"]:
+                if order["kind"] != "open":
+                    continue
+                pair = (1 if order["side"] == "buy" else -1, order["stop_loss"])
+                if pair in consumed.get(order["symbol"], set()):
+                    problems.append(f"consumed target re-entered: {order['client_order_id']}")
+        for effect in record.data.get("effects", []):
+            if effect["op"] == "book.symbol":
+                state = effect["state"]
+                pairs = (state or {}).get("consumed") or {"pairs": []}
+                consumed[effect["symbol"]] = {(d, s) for d, s in pairs["pairs"]}
+    return problems
+
+
+def problems_after_downtime(
+    result: BacktestResult, bars: list[Bar], mode: PositionMode
+) -> list[str]:
+    """The properties a run with downtime must keep (operator, 2026-12-23)."""
+    problems = problems_after_restart(result)
+    # Each venue event applied exactly once, in order.
+    events = of(result, "venue_event")
+    if [r.data["cursor"] for r in events] != list(range(1, len(result.venue_events) + 1)):
+        problems.append("venue cursors are not exactly 1..N")
+    if [r.data["event"] for r in events] != list(result.venue_events):
+        problems.append("the recorded events differ from the venue's")
+    kinds = order_kinds(result)
+    # No saved close ever opens a position: replay the fills in order.
+    ledger = Portfolio(starting_balance=Decimal(0), contract_sizes=SIZES, position_mode=mode)
+    for fill in result.fills:
+        order = kinds.get(fill.client_order_id)
+        if order is not None and order["kind"] == "close":
+            held = ledger.positions().get(fill.ticket)
+            if (
+                held is None
+                or (held.quantity > 0) == (fill.quantity > 0)
+                or abs(fill.quantity) > abs(held.quantity)
+            ):
+                problems.append(f"close {fill.client_order_id} opened or overshot ({fill})")
+        ledger.apply_fill(fill)
+    # Old opening orders never fill late: an opening fill is at the first bar
+    # of its symbol AFTER the deciding bar in the processing order -- the
+    # venue's fill rule ("the next bar that exists"). Not by clock time: a
+    # target decided on one symbol's bar fills on the other symbol's bar of
+    # the same instant, which opened before the decision (a known gap, the
+    # orchestrator item "mark every bar sharing a close time first").
+    for fill in result.fills:
+        order = kinds.get(fill.client_order_id)
+        if order is None or order["kind"] != "open":
+            continue
+        decided = order["decided"]["position"]
+        first = next(b.ts_open for b in bars[decided + 1 :] if b.symbol == fill.symbol)
+        if fill.ts != first:
+            problems.append(f"opening order {fill.client_order_id} filled late, at {fill.ts}")
+    # A cancelled order never fills.
+    filled = {f.client_order_id for f in result.fills}
+    for record in of(result, "order_cancelled"):
+        if record.data["client_order_id"] in filled:
+            problems.append(f"cancelled order {record.data['client_order_id']} filled")
+    # No position left without the engine's stop (and none with another).
+    book = result.engine_state["book"]
+    for position in result.final_positions:
+        stop = (book.get(position.symbol) or {}).get("stop")
+        if position.stop_loss != stop:
+            problems.append(f"{position.ticket} holds stop {position.stop_loss}, the engine {stop}")
+    return problems

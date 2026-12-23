@@ -1,5 +1,5 @@
 """ScriptedTargets -- targets written out in advance, keyed by the bar being
-processed. NOT BUILT (PC.4c; docs/state.md, "PC.4c -- the restart: design").
+processed (PC.4c; docs/state.md, "PC.4c -- the restart: design").
 
 The restart tests kill the engine and start a new one from fresh copies of
 its components, so a strategy must give the same answer for a bar however
@@ -24,9 +24,7 @@ from datetime import datetime
 from typing import Any
 
 from engine.core.portfolio import PortfolioView
-from engine.core.types import Bar, TargetPosition
-
-NOT_BUILT = "PC.4c: ScriptedTargets is not built yet"
+from engine.core.types import Bar, TargetPosition, require_utc
 
 
 class ScriptedTargets:
@@ -36,20 +34,35 @@ class ScriptedTargets:
         *,
         warmup_bars: int = 0,
     ) -> None:
-        raise NotImplementedError(NOT_BUILT)
+        copied: dict[tuple[str, datetime], tuple[TargetPosition, ...]] = {}
+        for (symbol, when), targets in script.items():
+            if when.tzinfo is None:
+                raise ValueError(
+                    f"script[{symbol!r}]: close time {when!r} is naive; keys are UTC close times"
+                )
+            require_utc(f"script[{symbol!r}] close time (UTC)", when)
+            for target in targets:
+                if not isinstance(target, TargetPosition):
+                    raise TypeError(
+                        f"script[{symbol!r}, {when.isoformat()}]: {target!r} is not a "
+                        "TargetPosition"
+                    )
+            copied[(symbol, when)] = tuple(targets)  # a copy: later edits do not leak in
+        self._script = copied
+        self._warmup_bars = warmup_bars
 
     def on_bar(
         self,
         bar: Bar,
-        features: Mapping[str, Any],
-        portfolio: PortfolioView,
+        features: Mapping[str, Any],  # noqa: ARG002 -- a script needs none of these
+        portfolio: PortfolioView,  # noqa: ARG002
     ) -> list[TargetPosition]:
-        raise NotImplementedError(NOT_BUILT)
+        return list(self._script.get((bar.symbol, bar.ts_close), ()))
 
     @property
     def required_features(self) -> set[str]:
-        raise NotImplementedError(NOT_BUILT)
+        return set()
 
     @property
     def warmup_bars(self) -> int:
-        raise NotImplementedError(NOT_BUILT)
+        return self._warmup_bars

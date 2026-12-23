@@ -2,14 +2,14 @@
 
 **Last session:** 2026-12-23 (**PC.4c designed, then BUILT (WIP)**: operator decisions
 A-F; whole instants before decisions (the look-ahead fix); half-finished instants and bad
-bar streams; breaks R1-R25 predicted, not run; see "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
+bar streams; breaks R1-R25 RUN: 11 of 15 match by name, R3/R4/R10/R25 do not -- NOT complete, stopped for the operator; see "Break results" and "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
 2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
 PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed and built 2026-12-23,
-WIP: whole instants before decisions built, breaks R1-R24 predicted, not run**; then PC.5
+WIP: breaks run 2026-12-23, 11 of 15 match by name; R3, R4, R10, R25 do not (see "Break results"); awaiting the operator**; then PC.5
 (exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
@@ -1144,6 +1144,66 @@ netting's doubled ledger moves EURUSD's stop-out at bar 13; R10 halts on rule E;
 reaches the point; R25 loses EURUSD's bar of instant 6 (bar 13), which stops its long. **No
 count changes.** Full run after the move: 1234 passed, 0 failed, 1 skipped. But R25's "proc mid x2" was WRONG at bar 4 (it passed, as the operator
 found): the move makes that prediction true rather than the prediction having been right.
+
+**Break results (run 2026-12-23 at 12573bd; the predictions above stand unedited).** Each
+break: the exact edit above applied, the full run (`-m "not requires_mt5"`), compared BY
+NAME with the predicted list, restored; after every one the harness SHA-256 matched and
+`git diff -- src tests` was empty.
+
+| Break | Predicted | Actual | Names match |
+|---|---|---|---|
+| R1 | 26 | 26 | yes |
+| R2 | 75 | 75 | yes |
+| R3 | 62 | 62 | **no** (1 missed, 1 extra) |
+| R4 | 8 | 10 | **no** (2 extra) |
+| R10 | 60 | 58 | **no** (2 missed) |
+| R12 | 12 | 12 | yes |
+| R13 | 2 | 2 | yes |
+| R14 | 4 | 4 | yes |
+| R16 | 16 | 16 | yes |
+| R17 | 26 | 26 | yes |
+| R21 | 6 | 6 | yes |
+| R22 | 6 | 6 | yes |
+| R23 | 2 | 2 | yes |
+| R24 | 26 | 26 | yes |
+| R25 | 18 | 34 | **no** (16 extra) |
+
+**Wrongly predicted tests, and why** ("missed" = predicted to fail, passed; "extra" =
+predicted to pass, failed):
+- **R3 extra:** `test_a_rolling_feature...[netting]` -- `engine_state` differs at kills
+  from bar 3 on (the replayed cursor). Covered by R3's LOW CONFIDENCE note.
+- **R3 missed:** `test_an_intent_of_several_orders...[netting]` -- NOT marked low
+  confidence. Under netting the replay does not raise; it shows only in `engine_state`,
+  and this test compares orders, intents and sends, not `engine_state`. The prediction
+  assumed every netting test of the restart loops would see the doubled ledger. **This
+  test cannot see R3 under netting** (its hedging copy does).
+- **R4 extra:** `test_a_bar_died_in_is_finished_without_a_newer_bar_and_skipped_with_one`
+  x2 -- NOT marked low confidence. The kill is at `intent_recorded` bar 8 with one instant
+  down; under R4 the closes are already at the venue, so they fill during the downtime at
+  bar 10's open (11:15), not bar 12's (11:30). A correct catch, missed by the prediction:
+  the test's instant-based bar-12 assertion was added after R4 was predicted, and the
+  round-4 recheck did not revisit it.
+- **R10 missed:** the real-process kill at `venue_mid_instant:12:0` x2 -- NOT marked low
+  confidence. Review 4's trace ("R10 halts on rule E") is wrong: probed at that restart,
+  the venue and the ledger both hold NO position (gold flat, EURUSD stopped at bar 13),
+  no attempt is pending and no order is saved, so R10's four reads see the same empty
+  list. **The move to bar 12 gave this test the lost-bar catch and took away its R10
+  catch** (at bar 4 positions were open). R10 is still caught by 58 other tests, including
+  the real-process kills at the other three points.
+- **R25 extra (16):** TR downtime x4, restart steps[several-instants] x2; TD costs loop
+  [one/several-instants] x4, both modes x2; TI every-point[one-instant] x2; TI2 one
+  instant down x2 -- every one in R25's LOW CONFIDENCE group. Cause: without the finish,
+  the downtime loop re-ticks gold's already-ticked bar, so the venue counts one bar more
+  than it has processed; near the end of the data the restart then feeds a position past
+  the last bar (`IndexError` in `_feed`, position 22). The prediction saw the re-tick but
+  not the miscount.
+
+**Outcome (step 3): NOT complete.** R3's several-orders[netting], R4's bar-died-in and
+R10's proc mid were wrongly predicted without a LOW CONFIDENCE mark, and two of them are
+tests that should have caught a break and did not (R3 netting several orders; R10 proc mid
+at bar 12). Committed WIP and stopped for the operator. Open for the operator: whether to
+add a real-process kill that sees R10 (e.g. keep `venue_mid_instant:4:0` beside `:12:0`),
+and whether the several-orders test should also compare `engine_state`.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

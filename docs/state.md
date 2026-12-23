@@ -1205,6 +1205,52 @@ at bar 12). Committed WIP and stopped for the operator. Open for the operator: w
 add a real-process kill that sees R10 (e.g. keep `venue_mid_instant:4:0` beside `:12:0`),
 and whether the several-orders test should also compare `engine_state`.
 
+**Review 5 (operator, 2026-12-23): stopping was right; the recorded causes accepted; both
+open questions answered yes. Three gaps closed (ca43a68), before any second-round break:**
+(1) the real-process kill test keeps `venue_mid_instant:4:0` beside `:12:0` (bar 4 has open
+positions and sees R10; bar 12 has the stop-out and sees a lost bar); (2) the several-
+orders test also compares the full `comparable` result, `engine_state` included; (3) the
+simulated venue refuses a bar whose close time is not later than the last bar it processed
+for that symbol, before changing or journalling anything (R25's 16 extras were a bar
+processed twice, seen only as an `IndexError`). Test first, TD
+`test_the_venue_refuses_a_bar_not_later_than_its_symbols_last_before_anything`, shown
+failing in both modes (DID NOT RAISE). Full run 1238 passed, 0 failed, 1 skipped; no figure
+or expectation changed.
+
+**Breaks, second round -- predictions written 2026-12-23 BEFORE any run.** The first
+round's predictions and results above stand unedited. Same exact edits. Names: S = TR
+several orders x2 (changed); P4 = TR real-process kill `[*-venue_mid_instant:4:0]` x2
+(added); V = the venue-refuses test x2 (added). V calls `SimVenue` directly and no break
+touches `tick`, so **V passes under every break**. For a full-run break, the prediction is
+the first round's ACTUAL failing set (the unchanged tests' observed result) plus the
+traced changes.
+- **R2 (full): 75 -> 77.** + P4 x2 (no store reloaded: halts on the first known fill, as at
+  the other three points). S already fails.
+- **R3 (full): 62 -> 65.** + S[netting] (the replayed cursor doubles the netting ledger;
+  now seen in `engine_state`), + P4 x2 (hedging: the replayed opening fill raises;
+  netting: the doubled ledger is in `engine_state`, which `comparable_text` includes). The
+  rolling feature[netting] still fails (round 1's extra).
+- **R4 (full): 10 -> 10** (round 1's 8 + the bar-died-in test x2). S passes: the kill is
+  after the first order's `order_sent`; the base run under R4 already submits every order
+  twice (the venue keeps one per id, or uninterrupted runs would fail), so the restart's
+  resend changes nothing. P4 passes: `venue_mid_instant` falls before any decision.
+- **R10 (full): 58 -> 60.** + P4 x2: at the restart gold holds a position with its stop;
+  the ledger has no stops, so rule E halts (as at `stop_modified:4:0`).
+- **R24 (full): 26 -> 28.** + P4 x2: the point never comes (the child never reaches it).
+- **R25 (full): 34 -> 34**, the same names; **the 16 downtime tests now fail by the venue's
+  refusal** ("not later than"), not by an `IndexError`: dead between gold's and EURUSD's
+  bars, the downtime loop takes `instant_of(venue.ticked)`, the instant already begun, and
+  ticks gold's bar again -- now refused. Checked by message after the run. P4 passes: no
+  downtime, so no re-tick, and EURUSD's lost bar at instant 2 changes nothing (operator's
+  finding, review 4). S passes: the kill is after the instant is fully processed.
+- **R1 (changed/added only):** S x2 FAIL (as round 1: re-decided intent, empty plan); P4
+  passes (a restart after `venue_mid_instant` starts at a bar with no saved intent); V passes.
+- **R12, R13, R14, R16, R17, R21, R22, R23 (changed/added only): all six pass.** S: no
+  downtime, no newer bar, the flip's intent is not `stop_rejected` (R12), its closes still
+  have positions (R13), no death point between the split records (R14), no newer bar
+  (R16, R22), ids compare run-to-run under the same break (R17), gold-only attempt and
+  feature fixtures (R21, R23). P4: as at the other three points, each passed round 1.
+
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 
 - **Tests first, shown failing:** 92 red against stubs, every one for the right reason

@@ -300,3 +300,113 @@ def test_killed_at_every_point_inside_every_instant(
             failures.append((point, problems))
     assert {p.name for p in sc.kill_points(base)} == set(DEATH_POINTS)
     assert not failures, sc.report(failures)
+
+
+# --- dying halfway through an instant (operator, 2026-12-23) ---------------------------
+#
+# Killed after the venue has processed gold's bar of an instant but before
+# EURUSD's. On restart the simulated venue first finishes the instant it is
+# in; every bar is then processed once, fed once per life, and decided,
+# skipped or missed. Before the fix the restart never processed EURUSD's bar.
+
+
+def _mid_instant_points(result) -> list[Point]:
+    return [p for p in sc.kill_points(result) if p.name == "venue_mid_instant"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_killed_between_the_two_bars_of_every_instant_equals_the_uninterrupted_run(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    base = sc.run(mode, paths())
+    points = _mid_instant_points(base)
+    assert [p.bar_index for p in points] == list(range(0, 22, 2))  # gold's bar, every instant
+    failures = []
+    for point in points:
+        result = sc.run(mode, paths(), deaths=[Death(point)])
+        if differ := sc.diff(sc.comparable(result), sc.comparable(base)):
+            failures.append((point, differ))
+        if problems := sc.unaccounted(result) + sc.problems_after_restart(result):
+            failures.append((point, problems))
+    assert not failures, sc.report(failures)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_killed_between_the_two_bars_with_one_instant_down_keeps_every_rule(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    base = sc.run(mode, paths())
+    bars = sc.bars()
+    assert _mid_instant_points(base), "the venue never stopped between two bars"
+    failures = []
+    for point in _mid_instant_points(base):
+        result = sc.run(mode, paths(), deaths=[Death(point, downtime_instants=1)])
+        if problems := sc.unaccounted(result) + sc.problems_after_downtime(result, bars, mode):
+            failures.append((point, problems))
+        if result.venue_events and len(sc.of(result, "venue_event")) != len(result.venue_events):
+            failures.append((point, "an event not recorded"))
+    assert not failures, sc.report(failures)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_previous_instant_also_unfinished_feeds_no_bar_twice_and_loses_none(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    """Killed between the two bars of instant I, restarted, then killed between
+    the two bars of instant I + 1: no bar fed twice in one life, none
+    unaccounted for, and the run equal to the uninterrupted one."""
+    base = sc.run(mode, paths())
+    assert len(_mid_instant_points(base)) > 2, "the venue never stopped between two bars"
+    failures = []
+    for first in _mid_instant_points(base)[:-1]:
+        second = Point("venue_mid_instant", first.bar_index + 2, 0, 1)
+        result = sc.run(mode, paths(), deaths=[Death(first), Death(second)])
+        if result.restarts != 2:
+            failures.append((first, f"{result.restarts} restarts"))
+        if problems := sc.unaccounted(result):
+            failures.append((first, problems))
+        if differ := sc.diff(sc.comparable(result), sc.comparable(base)):
+            failures.append((first, differ))
+    assert not failures, sc.report(failures)
+
+
+# --- bad bar streams are refused before anything runs ----------------------------------------
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_close_time_earlier_than_the_previous_bars_is_refused(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    bars = [sc.bar(GOLD, 1, "2000"), sc.bar(EUR, 0, "1.10000")]
+    with pytest.raises(ValueError, match="close"):
+        sc.run(mode, paths(), the_bars=bars, the_strategy=ScriptedTargets({}))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_one_symbol_twice_in_one_instant_is_refused(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    closing_together = [
+        _bar(GOLD, T9 + timedelta(minutes=45), 15, "2000"),  # 09:45-10:00
+        _bar(GOLD, T9, 60, "2000"),  # 09:00-10:00: the same close
+    ]
+    with pytest.raises(ValueError, match="twice"):
+        sc.run(mode, paths(), the_bars=closing_together, the_strategy=ScriptedTargets({}))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_mixed_bar_lengths_merged_by_open_time_are_refused(
+    mode: PositionMode, paths: sc.StorePaths
+) -> None:
+    """merge_bars orders by OPEN time: an hourly EURUSD bar opening at 10:00
+    comes before a 15-minute gold bar opening at 10:15, though it closes later.
+    Mixed lengths are refused for now (orchestrator item)."""
+    bars = merge_bars(
+        {
+            GOLD: [_bar(GOLD, T9 + timedelta(minutes=75), 15, "2000")],
+            EUR: [_bar(EUR, T9 + timedelta(minutes=60), 60, "1.10000")],
+        },
+        [GOLD, EUR],
+    )
+    with pytest.raises(ValueError, match="close"):
+        sc.run(mode, paths(), the_bars=bars, the_strategy=ScriptedTargets({}))

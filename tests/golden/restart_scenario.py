@@ -407,3 +407,25 @@ def problems_after_downtime(
         if position.stop_loss != stop:
             problems.append(f"{position.ticket} holds stop {position.stop_loss}, the engine {stop}")
     return problems
+
+
+def unaccounted(result: BacktestResult) -> list[str]:
+    """Operator, 2026-12-23: every bar is processed once, fed once per life,
+    and either decided (a watermark), recorded as skipped, or covered by a
+    restart record as missed. What breaks that, as text."""
+    problems = []
+    lives: dict[tuple[int, int], int] = {}
+    for life, position in result.feeds:
+        lives[(life, position)] = lives.get((life, position), 0) + 1
+    problems += [f"bar {p} fed {n} times in life {life}" for (life, p), n in lives.items() if n > 1]
+    decided = {r.data["position"] for r in of(result, "watermark")}
+    skipped = {r.data["bar"]["position"] for r in of(result, "bar_skipped")}
+    missed: set[int] = set()
+    for record in of(result, "restart"):
+        span = record.data.get("missed")
+        if span is not None:
+            missed |= set(range(span["first"], span["last"] + 1))
+    for position in range(result.bars_processed):
+        if position not in decided | skipped | missed:
+            problems.append(f"bar {position} neither decided, skipped nor missed")
+    return problems

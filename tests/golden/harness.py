@@ -163,6 +163,7 @@ TEST_IDENTITY = "c4" * 32  # open case 1: the identity of every test store
 # Every named place in one bar where a test may kill the engine, in the order
 # an uninterrupted bar reaches them.
 DEATH_POINTS: tuple[str, ...] = (
+    "venue_mid_instant",  # the venue has ticked one bar of an instant, not the next
     "bar_start",  # the venue has ticked every bar of the instant; nothing recorded
     "event_recorded",  # after one venue_event record (the nth of the instant)
     "attempt_recorded",  # after a stop_move_attempt record, before any stop is sent
@@ -314,6 +315,9 @@ class BacktestResult:
     # Test 6 (operator): at each restart's end, every venue ticket's (symbol,
     # stop) and the engine's stop in force per symbol, for checking rule E.
     restart_states: tuple = ()
+    # Every (life, stream position) fed to the features, in order: no bar may
+    # be fed twice in one life (operator, 2026-12-23).
+    feeds: tuple = ()
 
     def describe(self) -> str:
         """A plain-text account of the run, used as the message on a failed
@@ -394,6 +398,7 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 f"{symbol}: contract size {contract_sizes[symbol]} disagrees with the "
                 f"instrument spec's {spec.contract_size}"
             )
+    _refuse_a_bad_stream(bars)
     if store in ("none", "memory"):
         if deaths or resume:
             raise ValueError(
@@ -454,6 +459,9 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 if fresh:
                     engine.start()
                 else:
+                    # Before anything is read from it, the simulated venue
+                    # finishes the instant it is in (operator, 2026-12-23).
+                    _venue_finishes_instant(venue, run)
                     engine.restart()
                 engine.run_bars()
                 return engine.result()
@@ -462,7 +470,8 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 state.close()  # as a dead process's handle and lock are released
                 if death.during_downtime is not None:
                     death.during_downtime(venue)
-                for _ in range(death.downtime_instants):  # whole instants
+                _venue_finishes_instant(venue, run)  # time passes for the venue
+                for _ in range(death.downtime_instants):  # then whole instants
                     if venue.ticked < len(run.bars):
                         first, last = run.instant_of(venue.ticked)
                         for k in range(first, last + 1):
@@ -490,6 +499,7 @@ class _Run:
     at_point: Callable[[Point], None] | None
     life: int
     points: list[Point] = field(default_factory=list)
+    feeds: list[tuple[int, int]] = field(default_factory=list)
     restart_states: list[dict[str, Any]] = field(default_factory=list)
     _counts: dict[tuple[str, int, int], int] = field(default_factory=dict)
     _instants: list[tuple[int, int]] = field(default_factory=list)
@@ -804,6 +814,7 @@ class _Engine:
         self._next = 0
 
     def _feed(self, position: int) -> None:
+        self._run.feeds.append((self._run.life, position))
         bar = self._run.bars[position]
         self._latest_bar[bar.symbol] = bar
         self._features.update(bar)
@@ -822,6 +833,8 @@ class _Engine:
                 for k in range(first, last + 1):
                     if venue.ticked <= k:
                         venue.tick(run.bars[k])
+                        if k < last:  # between two bars of one instant, at the venue
+                            self._point("venue_mid_instant", k)
                 self._point("bar_start", first)
                 self._apply_new_events("event_recorded", first)
                 for k in range(first, last + 1):
@@ -1062,6 +1075,7 @@ class _Engine:
                 "number": self._restart_records + 1,
                 "watermark": self._ref(self._watermark),
                 "newest": self._ref(newest),
+                "missed": self._missed(after, newest) if newer else None,
                 "cursor_seen": len(venue.events),
             },
         )
@@ -1092,6 +1106,13 @@ class _Engine:
             self._next = self._finishing = after
         else:
             self._next = newest + 1
+
+    def _missed(self, after: int, newest: int) -> dict[str, int] | None:
+        """The bars closed while the engine was down beyond the unfinished
+        instant (whose undecided bars are skipped, one record each): never
+        decided, named here."""
+        first = self._run.instant_of(after)[1] + 1
+        return {"first": first, "last": newest} if first <= newest else None
 
     def _check_explained(self) -> None:
         """Spec §5.3 step 4: every ticket and every pending order at the
@@ -1307,6 +1328,7 @@ class _Engine:
             restarts=self._run.life,
             records=tuple(self._store.records()),
             restart_states=tuple(self._run.restart_states),
+            feeds=tuple(self._run.feeds),
         )
 
 
@@ -1502,6 +1524,38 @@ class SimVenue:
             rejections=tuple(rejections),
             stop_fills=tuple(stop_fills),
         )
+
+
+def _refuse_a_bad_stream(bars: Sequence[Bar]) -> None:
+    """Refused before anything runs (operator, 2026-12-23): a close time
+    earlier than the previous bar's, or one symbol twice in one instant (an
+    instant is every bar with one close time). `merge_bars` orders by OPEN
+    time, so bars of mixed lengths can come out in the wrong close order;
+    refusing them is enough for now (orchestrator item: mixed lengths)."""
+    current: datetime | None = None
+    in_instant: set[str] = set()
+    for bar in bars:
+        if current is not None and bar.ts_close < current:
+            raise ValueError(
+                f"{bar.symbol} bar closing {bar.ts_close.isoformat()} comes after a bar "
+                f"closing {current.isoformat()}: close times must never go back (bars of "
+                "mixed lengths merged by open time?)"
+            )
+        if bar.ts_close != current:
+            current, in_instant = bar.ts_close, set()
+        if bar.symbol in in_instant:
+            raise ValueError(
+                f"{bar.symbol} appears twice in the instant closing {bar.ts_close.isoformat()}"
+            )
+        in_instant.add(bar.symbol)
+
+
+def _venue_finishes_instant(venue: SimVenue, run: _Run) -> None:
+    """The simulated venue processes the rest of the instant it is in, if it
+    stopped between two of its bars (operator, 2026-12-23). Live, the engine
+    cannot make the venue do this: phase 7, with the late-or-missing-bar rule."""
+    while 0 < venue.ticked < len(run.bars) and run.instant_of(venue.ticked)[0] < venue.ticked:
+        venue.tick(run.bars[venue.ticked])
 
 
 def _refuse_a_rollover_inside(bar: Bar, costs: CostModel, stopped: Sequence[Position]) -> None:

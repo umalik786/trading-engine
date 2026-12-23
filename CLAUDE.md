@@ -73,7 +73,7 @@ See `docs/state.md` for anything more recent than this line.
 
 **Running the tests (operator, 2026-12-23).**
 - Quick run, while working: `uv run pytest` -- leaves out `requires_mt5` and the `slow`
-  exhaustive restart loops (seconds).
+  exhaustive restart loops (under a minute).
 - Full run: `uv run pytest -m "not requires_mt5"` -- includes the `slow` loops (about six
   minutes). **Every commit that completes a step needs the full run.**
 

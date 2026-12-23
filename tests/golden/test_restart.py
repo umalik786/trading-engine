@@ -559,7 +559,13 @@ def _first_line(process: subprocess.Popen, timeout: float) -> str:
 
 
 @pytest.mark.parametrize(
-    "stop_at", ["intent_recorded:10:0", "stop_modified:4:0", "order_submitted:10:0"]
+    "stop_at",
+    [
+        "intent_recorded:10:0",
+        "stop_modified:4:0",
+        "order_submitted:10:0",
+        "venue_mid_instant:4:0",  # between gold's and EURUSD's bars of instant 2
+    ],
 )
 @pytest.mark.parametrize("mode", MODES)
 def test_a_real_process_killed_resumes_to_the_uninterrupted_result(

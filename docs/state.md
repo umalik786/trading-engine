@@ -1,8 +1,8 @@
 # Current State
 
 **Last session:** 2026-12-23 (**PC.4c designed, then BUILT (WIP)**: operator decisions
-A-F; then whole instants before decisions (the look-ahead fix); breaks predicted, not
-run; see "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
+A-F; whole instants before decisions (the look-ahead fix); half-finished instants and bad
+bar streams; breaks R1-R25 predicted, not run; see "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
@@ -1040,6 +1040,96 @@ the recheck is beside each. TI = tests/golden/test_instants.py.
   yet_waits x2 wirings (a second note at instant 1). Predicted to pass: the main scenario's
   runs (each symbol decides only itself), the baskets, the stop wiring, the two
   look-ahead halt tests, TI killed-between.
+
+**PC.4c review 3 (operator, 2026-12-23): e30004f approved (the look-ahead fix); ticket 4
+`not_sent` confirmed. Breaks NOT run. Two gaps, fixed tests first:**
+1. **Dying halfway through an instant.** Killed after the venue processed gold's bar of an
+   instant and before EURUSD's, the restart never processed EURUSD's bar, silently
+   (operator: reproduced at instants 1-10; at instant 6 final equity 99,400, not 99,300); with
+   the previous instant also unfinished, gold's bar was fed twice and neither decided nor
+   skipped. **Fix: on restart, before anything is read from it, the simulated venue finishes
+   the instant it is in** (`_venue_finishes_instant`, also first thing in any downtime).
+   Every bar is processed once, fed once per life, and decided, skipped, or covered as
+   missed by the `restart` record's new `missed` span. **New death point `venue_mid_instant`**
+   (after the venue ticked a bar that is not its instant's last), in every exhaustive loop
+   and in the real-process kill test (`venue_mid_instant:4:0`). *Phase 7:* live, the engine
+   cannot make the venue finish an instant -- with the late-or-missing-bar rule.
+2. **Bad bar streams refused before anything runs** (`_refuse_a_bad_stream`): a close time
+   earlier than the previous bar's, or one symbol twice in one instant. `merge_bars` sorts
+   by OPEN time, so mixed bar lengths can come out in the wrong close order. *Orchestrator:*
+   mixed bar lengths.
+- **Tests first (TI, both modes): killed between the two bars of every instant, no downtime,
+  equals the uninterrupted run; the same with one instant down keeps every rule; the
+  previous instant also unfinished (killed between the bars of instants I and I + 1): no bar
+  fed twice, none unaccounted; each bad stream refused (earlier close, a symbol twice, mixed
+  lengths merged by open time).** Shown failing: 20 (the 12 new, the two death-point coverage
+  tests, the two real-process kills at the new point, the four exhaustive instant loops). Two
+  new tests first passed vacuously (the point was never reached, so their loops were
+  empty); each now asserts the point is reached, and then failed.
+- **Built**; no existing figure or expectation changed. Result gains `feeds` (life, position).
+  **Full run: 1234 passed, 0 failed, 1 skipped, 5 min 55 s; quick run 1205 passed, 46 s.**
+
+**Breaks rechecked again 2026-12-23 against the half-finished-instant build (NOT run).**
+Originals and the first recheck stand above; this is beside them. Each with its exact edit
+(all in tests/golden/harness.py unless named). TI2 = the six new instant tests of review 3;
+"proc mid" = the real-process kill at `venue_mid_instant:4:0`, x2 modes.
+- **R1** -- in `_Engine._decide_bar`, delete the two lines `if _client_order_id(self._name,
+  target.symbol, bar, index) in self._intents:` / `continue`. 24 -> 26 -> **26**: a restart
+  after `venue_mid_instant` starts at a bar with no saved intent, so the new tests pass.
+- **R2** -- in `_Engine.restart`, replace the loop `for record in self._store.records():
+  self._absorb(record, rebuild=True)` with nothing. 61 -> 67 -> **75**: + TI2 killed between
+  the bars x2, one instant down x2, previous also unfinished x2, proc mid x2 (each halts on
+  the first known fill).
+- **R3** -- in `_Engine.restart`, add `self._cursor = 0` right after the rebuild loop. 48 ->
+  54 -> **62**: + the same eight.
+- **R4** -- in `_Engine._decide`, inside `finish`, add `for order in orders:
+  self._venue.submit(order)` before `self._write("intent", ...)`. 8 -> 8 -> **8**.
+- **R10** -- in `_check_explained`, `_resolve_after_newer`, `_resolve_saved_orders` and
+  `_check_stops`, read `self._ledger.positions()` (values for the lists) wherever they read
+  `self._venue.positions()` or `self._venue.portfolio.positions()`. 46 -> 52 -> **60**: + the
+  same eight (rule E halts on the ledger's missing stops).
+- **R12** -- in `_decide_bar`, change the skip to `if intent_id in self._intents and
+  self._intents[intent_id]["outcome"] != "stop_rejected": continue`. 10 -> 12 -> **12**.
+- **R13** -- in `_resolve_saved_orders`, replace the `if order["kind"] == "close":` block's
+  body with `pass` (every close sent unchecked). 2 -> 2 -> **2**.
+- **R14** -- in `_apply_new_events`, write `venue_event(self._cursor + 1, event, [])`, then
+  `self._write("engine_change", {"effects": effects})`; in `_absorb`, accept
+  `engine_change` (its effects applied as any record's). 3 -> 4 -> **4**.
+- **R16** -- in `_resolve_saved_orders`, delete the `if any(bars[k].symbol == symbol and
+  bars[k].ts_close > at ...)` block (opening orders always sent). 10 -> 16 -> **16**: no
+  order is unsent at a `venue_mid_instant` death.
+- **R17** -- `_client_order_id` returns
+  `f"{strategy_name}:{bar.ts_close.isoformat()}:{symbol}:{intent_index}"`. 38 -> 26 -> **26**.
+- **R21** -- in `_event_effects`, delete `if attempt is not None:` /
+  `self._book.record_rejected_stop(_target_from(attempt["target"]))`. 6 -> 6 -> **6**.
+- **R22** -- in `_resolve_after_newer`, `tightens = True`. 6 -> 6 -> **6**.
+- **R23** -- in `_Engine.restart`, the warm-up loop sets only `self._latest_bar[bars[k].symbol]
+  = bars[k]` (no `self._feed`). 2 -> 2 -> **2**.
+- **R24** -- in `run_bars`, each bar ticked, `bar_start`, its events recorded, fed and decided
+  before the next bar of its instant (the pre-v3.17 flow; no `venue_mid_instant` point; the
+  look-ahead check and `_venue_finishes_instant` kept). 16 -> **26**. Traced through every
+  restart test: the main scenario's restart loops (TR no-downtime, downtime, restart steps,
+  twice, the named cases, proc at the three old points) PASS -- each symbol decides only
+  itself, so a restart that finishes the venue's instant first changes nothing anyone
+  decides; TD A/B, D, E, F and the rolling feature PASS (gold only, or the same scenario);
+  TD costs loops and both-modes PASS; TI killed-between PASS (with one instant down, the
+  venue finishes instant 2, then instant 3: EURUSD's bar 5 skipped, as expected). FAIL:
+  TR test_every_death_point_and_every_bar_is_reached x2 and proc mid x2 (the point never
+  comes); TI2 killed between the bars x2, one instant down x2, previous also unfinished x2
+  (no point: each asserts it); TI fills-at-the-next-open x2, stop-not-triggered x2,
+  symbol-order x2, first-decision-sees-every-close x2, every-point x4; TD two targets x2;
+  test_sizer_wiring no-bar-yet x2 wirings. (In a restart that finishes an instant, R24
+  feeds the instant's later bars twice in that life -- seen only by the TI2 tests, already
+  failing.)
+- **R25 the venue does not finish its instant on restart** -- delete both calls to
+  `_venue_finishes_instant` (before `engine.restart()` and at the start of the downtime).
+  **18**: TI2 killed between the bars x2 (EURUSD's bar never processed), previous also
+  unfinished x2, proc mid x2; TR no-downtime x2, restart steps[no-downtime] x2, twice x2;
+  TD two targets x2, costs loop[no-downtime] x2; TI every-point[no-downtime] x2. Predicted to
+  pass, LOW CONFIDENCE: the one-instant and several-instant loops and TI2 one instant down
+  -- the downtime then re-ticks gold's bar (its instant starts behind the venue), which in
+  these zero-cost or boundary-rollover fixtures adds no event, and those tests check rules,
+  not equality.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 
@@ -3092,7 +3182,8 @@ fragments survive in this file (e.g. XAGUSD short +0.5 then). Not used as histor
   never does: it judges every ticket on the same price). Rule E would then halt a restart.
 - **A late or missing bar within an instant** (operator, 2026-12-23): live, decide how long
   to wait when one symbol's bar for an instant is late or missing before the instant is
-  decided.
+  decided. **With it (operator, review 3):** live, the engine cannot make the venue finish an
+  instant, as the simulated venue does on a restart.
 - **Reducing exposure must not simply be dropped** (operator decision D, 2026-12-23): live,
   a saved close that could close only part of its lots needs a rule; the backtest halts.
 

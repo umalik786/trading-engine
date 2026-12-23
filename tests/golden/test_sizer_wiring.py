@@ -321,9 +321,12 @@ class GoldAndSilver:
 
 def test_a_target_for_a_symbol_with_no_bar_yet_waits() -> None:
     # Gold's bar 0 comes first: silver has no bar, so its target waits -- no
-    # order, one note. On silver's bar 0 it is sized from silver's close:
+    # order, one note. On instant 1 it is sized from silver's close:
     # 0.6 x 100,000 / (5000 x 30) = 0.40. Gold: 0.4 x 100,000 / (100 x 2000) = 0.20.
-    bars = [_bar(0), _silver(0), _bar(1), _silver(1), _bar(2), _silver(2)]
+    # Silver's first bar is at instant 1 (operator, 2026-12-23): since every bar
+    # of an instant is processed before any decision, a silver bar at instant 0
+    # would already be there when gold's bar is decided.
+    bars = [_bar(0), _bar(1), _silver(1), _bar(2), _silver(2)]
     result = _run(bars, GoldAndSilver())
     assert [(o.symbol, o.quantity) for o in result.orders] == [
         (GOLD, Decimal("0.20")),

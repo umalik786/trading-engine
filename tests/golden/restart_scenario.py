@@ -182,6 +182,16 @@ def strategy() -> ScriptedTargets:
     return ScriptedTargets(script())
 
 
+def two_per_bar() -> ScriptedTargets:
+    """The scenario's targets, but BOTH returned on each gold bar, gold first:
+    the EURUSD target is decided on gold's bar, from EURUSD's latest bar."""
+    keyed: dict[tuple[str, datetime], list[TargetPosition]] = {}
+    for k, gold in GOLD_SCRIPT.items():
+        close = START + (k + 1) * WIDTH
+        keyed[(GOLD, close)] = [target(GOLD, *gold), target(EUR, *EUR_SCRIPT[k])]
+    return ScriptedTargets(keyed)
+
+
 class ScenarioSizer:
     """Quantities passed through (gold); weights to EquitySizer at 1% risk
     (EURUSD), so the run has risk budgets and an overrun. Its notes are the
@@ -373,18 +383,16 @@ def problems_after_downtime(
             ):
                 problems.append(f"close {fill.client_order_id} opened or overshot ({fill})")
         ledger.apply_fill(fill)
-    # Old opening orders never fill late: an opening fill is at the first bar
-    # of its symbol AFTER the deciding bar in the processing order -- the
-    # venue's fill rule ("the next bar that exists"). Not by clock time: a
-    # target decided on one symbol's bar fills on the other symbol's bar of
-    # the same instant, which opened before the decision (a known gap, the
-    # orchestrator item "mark every bar sharing a close time first").
+    # Old opening orders never fill late, and never early: an opening fill is
+    # at the first bar of its symbol opening at or after the decision's close
+    # -- the next instant's (operator decision, 2026-12-23: no fill at a price
+    # earlier than its decision).
     for fill in result.fills:
         order = kinds.get(fill.client_order_id)
         if order is None or order["kind"] != "open":
             continue
-        decided = order["decided"]["position"]
-        first = next(b.ts_open for b in bars[decided + 1 :] if b.symbol == fill.symbol)
+        decided = order["decided"]["ts_close"]
+        first = min(b.ts_open for b in bars if b.symbol == fill.symbol and b.ts_open >= decided)
         if fill.ts != first:
             problems.append(f"opening order {fill.client_order_id} filled late, at {fill.ts}")
     # A cancelled order never fills.

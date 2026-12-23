@@ -47,7 +47,8 @@ select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "DTZ", "PT", "RET", "SIM", "
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not requires_mt5'"
+addopts = "-m 'not requires_mt5 and not slow'"
 markers = [
     "requires_mt5: marks tests that require a live MetaTrader5 terminal connection (skipped by default)",
+    "slow: the exhaustive restart loops (minutes); left out of the default run, required before a step is committed as complete",
 ]

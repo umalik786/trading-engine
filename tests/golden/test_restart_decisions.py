@@ -89,7 +89,7 @@ def test_a_the_new_stop_hit_while_down_consumes_both_targets(
     mode: PositionMode, paths: sc.StorePaths
 ) -> None:
     bars, strategy = _gold(NEW_STOP_HIT, TIGHTEN)
-    death = Death(Point("stop_modified", 2, _last_modify(mode)), downtime_bars=1)
+    death = Death(Point("stop_modified", 2, _last_modify(mode)), downtime_instants=1)
     result = sc.run(mode, paths(), the_bars=bars, the_strategy=strategy, deaths=[death])
     assert [(f.quantity, f.price, f.trigger) for f in result.fills if f.trigger == "stop_loss"]
     assert all(f.price == D("1995") for f in result.fills if f.trigger == "stop_loss")
@@ -111,7 +111,7 @@ def test_a_the_old_stop_hit_while_down_consumes_both_targets(
     mode: PositionMode, paths: sc.StorePaths
 ) -> None:
     bars, strategy = _gold(OLD_STOP_HIT, TIGHTEN)
-    death = Death(Point("attempt_recorded", 2, 0), downtime_bars=1)
+    death = Death(Point("attempt_recorded", 2, 0), downtime_instants=1)
     result = sc.run(mode, paths(), the_bars=bars, the_strategy=strategy, deaths=[death])
     assert all(f.price == D("1990") for f in result.fills if f.trigger == "stop_loss")
     assert len(result.stop_outs) == (2 if mode == "hedging" else 1)
@@ -131,7 +131,7 @@ def test_a_and_b_some_tickets_moved_then_the_new_stop_hit(
     finished on ticket 2 (decision B), which is still held. Netting: the one
     position had moved, and is stopped."""
     bars, strategy = _gold(NEW_STOP_HIT, TIGHTEN)
-    death = Death(Point("stop_modified", 2, 0), downtime_bars=1)
+    death = Death(Point("stop_modified", 2, 0), downtime_instants=1)
     result = sc.run(mode, paths(), the_bars=bars, the_strategy=strategy, deaths=[death])
     tickets = sc.intent_at(result, 2).data["stop_move"]["tickets"]
     assert _consumed_pairs(result, GOLD) == {(1, D("1990")), (1, D("1995"))}
@@ -168,7 +168,7 @@ def test_b_a_loosening_move_after_a_newer_bar_is_undone_never_finished(
     mode: PositionMode, paths: sc.StorePaths
 ) -> None:
     bars, strategy = _gold(FLAT, LOOSEN)
-    death = Death(Point("stop_modified", 2, 0), downtime_bars=1)
+    death = Death(Point("stop_modified", 2, 0), downtime_instants=1)
     result = sc.run(mode, paths(), the_bars=bars, the_strategy=strategy, deaths=[death])
     tickets = sc.intent_at(result, 2).data["stop_move"]["tickets"]
     if mode == "hedging":
@@ -187,7 +187,7 @@ def test_b_a_loosening_move_never_sent_stays_unsent(
     mode: PositionMode, paths: sc.StorePaths
 ) -> None:
     bars, strategy = _gold(FLAT, LOOSEN)
-    death = Death(Point("attempt_recorded", 2, 0), downtime_bars=1)
+    death = Death(Point("attempt_recorded", 2, 0), downtime_instants=1)
     result = sc.run(mode, paths(), the_bars=bars, the_strategy=strategy, deaths=[death])
     assert set(sc.intent_at(result, 2).data["stop_move"]["tickets"].values()) == {"not_sent"}
     assert {p.stop_loss for p in result.final_positions} == {D("1990")}
@@ -204,7 +204,7 @@ def test_b_a_refused_restore_is_recorded_and_halts(
         ["2000", "2000", "2000", ("2000", "2000", "1984", "1985"), "1985"], LOOSEN
     )
     path = paths()
-    death = Death(Point("stop_modified", 2, 0), downtime_bars=1)
+    death = Death(Point("stop_modified", 2, 0), downtime_instants=1)
     with pytest.raises(StopRestoreRefusedError):
         sc.run(mode, path, the_bars=bars, the_strategy=strategy, deaths=[death])
     with FileStateStore.open(path, manifest_hash=sc.TEST_IDENTITY) as store:
@@ -277,7 +277,10 @@ def test_e_a_stop_changed_at_the_venue_while_down_halts(
         venue.modify_stop_by_hand("1" if mode == "hedging" else GOLD, D("1985"))
 
     path = paths()
-    death = Death(Point("watermark_recorded", 2, 0), downtime_bars=1, during_downtime=by_hand)
+    # Killed at the end of instant 3 (bar 7), no gold order pending, one instant
+    # down. (Was bar 2, with downtime counted in bars: a whole instant down now
+    # fills bar 2's gold order, whose stop overwrites the hand-moved one.)
+    death = Death(Point("watermark_recorded", 7, 0), downtime_instants=1, during_downtime=by_hand)
     with pytest.raises(StopMismatchError):
         sc.run(mode, path, deaths=[death])
     with FileStateStore.open(path, manifest_hash=sc.TEST_IDENTITY) as store:
@@ -328,22 +331,12 @@ def test_f_the_venue_journals_a_submit_before_answering(
 # bar), and at the first instant it has none yet ("no_bar_yet").
 
 
-def _two_per_bar() -> ScriptedTargets:
-    keyed: dict[tuple[str, datetime], list[TargetPosition]] = {}
-    for k in sc.GOLD_SCRIPT:
-        close = sc.START + (k + 1) * sc.WIDTH
-        keyed[(GOLD, close)] = [
-            sc.target(GOLD, *sc.GOLD_SCRIPT[k]),
-            sc.target(EUR, *sc.EUR_SCRIPT[k]),
-        ]
-    return ScriptedTargets(keyed)
-
-
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", MODES)
 def test_two_targets_on_one_bar_killed_at_every_point(
     mode: PositionMode, paths: sc.StorePaths
 ) -> None:
-    base = sc.run(mode, paths(), the_strategy=_two_per_bar())
+    base = sc.run(mode, paths(), the_strategy=sc.two_per_bar())
     second = [p for p in sc.kill_points(base) if p.name == "intent_recorded" and p.occurrence == 1]
     assert second, "no bar recorded two intents"
     expected = sc.comparable(base)
@@ -355,8 +348,8 @@ def test_two_targets_on_one_bar_killed_at_every_point(
                 result = sc.run(
                     mode,
                     paths(),
-                    the_strategy=_two_per_bar(),
-                    deaths=[Death(point, downtime_bars=downtime)],
+                    the_strategy=sc.two_per_bar(),
+                    deaths=[Death(point, downtime_instants=downtime)],
                 )
             except Exception as exc:
                 failures.append((point, downtime, repr(exc)))
@@ -435,7 +428,10 @@ def test_the_scenario_with_costs_reaches_fees_and_swap(
     assert Counter(s.symbol for s in with_swap.stop_outs) == Counter({GOLD: 1, EUR: 1})
 
 
-@pytest.mark.parametrize("downtime", [0, 1, 3], ids=["no-downtime", "one-bar", "several-bars"])
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "downtime", [0, 1, 3], ids=["no-downtime", "one-instant", "several-instants"]
+)
 @pytest.mark.parametrize("mode", MODES)
 def test_the_scenario_with_costs_killed_at_every_point(
     mode: PositionMode, downtime: int, paths: sc.StorePaths
@@ -451,7 +447,7 @@ def test_the_scenario_with_costs_killed_at_every_point(
                 paths(),
                 the_bars=bars,
                 cost_model=_ScenarioCosts(),
-                deaths=[Death(point, downtime_bars=downtime)],
+                deaths=[Death(point, downtime_instants=downtime)],
             )
         except Exception as exc:
             failures.append((point, repr(exc)))
@@ -522,6 +518,7 @@ def _seen(result) -> dict[int, str]:
     return {r.data["bar"]["position"]: r.data["target"]["reason"] for r in sc.intents(result)}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", MODES)
 def test_a_rolling_feature_is_the_same_at_every_decision_after_a_restart(
     mode: PositionMode, paths: sc.StorePaths
@@ -532,7 +529,7 @@ def test_a_rolling_feature_is_the_same_at_every_decision_after_a_restart(
     failures = []
     for point in sc.kill_points(base):
         for downtime in (0, 1, 3):
-            _, result = _sma_run(mode, paths(), deaths=[Death(point, downtime_bars=downtime)])
+            _, result = _sma_run(mode, paths(), deaths=[Death(point, downtime_instants=downtime)])
             got = _seen(result)
             wrong = {k: v for k, v in got.items() if seen.get(k) != v}
             if wrong:
@@ -569,7 +566,10 @@ def _net(result) -> dict[str, Decimal]:
     return out
 
 
-@pytest.mark.parametrize("downtime", [0, 1, 3], ids=["no-downtime", "one-bar", "several-bars"])
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "downtime", [0, 1, 3], ids=["no-downtime", "one-instant", "several-instants"]
+)
 def test_both_modes_end_with_the_same_net_lots_and_equity(
     downtime: int, paths: sc.StorePaths
 ) -> None:
@@ -578,7 +578,7 @@ def test_both_modes_end_with_the_same_net_lots_and_equity(
     assert len(shared) > 22
     failures = []
     for point in shared:
-        death = [Death(point, downtime_bars=downtime)]
+        death = [Death(point, downtime_instants=downtime)]
         h, n = sc.run("hedging", paths(), deaths=death), sc.run("netting", paths(), deaths=death)
         if (_net(h), h.final_equity) != (_net(n), n.final_equity):
             failures.append((point, _net(h), h.final_equity, _net(n), n.final_equity))

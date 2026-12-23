@@ -186,7 +186,13 @@ def test_each_kind_of_state_is_in_the_record_the_design_names(
         assert len(consumed) == 1, record
     # The rejected stop move: in gold t3's intent record, not in any event.
     rejected = _intent_at(result, 6)
-    assert set(rejected.data["stop_move"]["tickets"].values()) == {"rejected"}
+    # Operator, 2026-12-23: the venue refuses ticket 1; nothing is sent after a
+    # refusal (PC.3), so hedging's tickets 3 and 4 (t2's increase) are "not_sent".
+    assert rejected.data["stop_move"]["tickets"] == (
+        {"1": "rejected", "3": "not_sent", "4": "not_sent"}
+        if mode == "hedging"
+        else {GOLD: "rejected"}
+    )
     assert [n["kind"] for n in rejected.data["notes"]] == ["stop_rejected"]
     assert rejected.data["orders"] == []
     assert all(r.data["event"]["kind"] in ("fill", "entry_rejected") for r in events)
@@ -205,6 +211,7 @@ def test_each_kind_of_state_is_in_the_record_the_design_names(
 # --- 4. killed at every bar and every point, no downtime -------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", MODES)
 def test_killed_at_every_point_without_downtime_equals_the_uninterrupted_run(
     mode: PositionMode, paths: sc.StorePaths
@@ -227,7 +234,8 @@ def test_killed_at_every_point_without_downtime_equals_the_uninterrupted_run(
 # --- the same with downtime ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("downtime", [1, 3], ids=["one-bar", "several-bars"])
+@pytest.mark.slow
+@pytest.mark.parametrize("downtime", [1, 3], ids=["one-instant", "several-instants"])
 @pytest.mark.parametrize("mode", MODES)
 def test_killed_at_every_point_with_downtime_keeps_every_rule(
     mode: PositionMode, downtime: int, paths: sc.StorePaths
@@ -238,7 +246,7 @@ def test_killed_at_every_point_with_downtime_keeps_every_rule(
     seen: Counter[str] = Counter()
     for point in _kill_points(base):
         try:
-            result = sc.run(mode, paths(), deaths=[Death(point, downtime_bars=downtime)])
+            result = sc.run(mode, paths(), deaths=[Death(point, downtime_instants=downtime)])
         except Exception as exc:
             failures.append((point, repr(exc)))
             continue
@@ -251,14 +259,15 @@ def test_killed_at_every_point_with_downtime_keeps_every_rule(
     # The loop really exercises the restart's rules.
     assert seen["bar_skipped"] > 0
     assert seen["orders_skipped"] > 0
-    if downtime > 1:  # one bar is always the other symbol's: no opening order is late
+    if downtime > 1:  # several instants: an unsent opening order is always late
         assert seen["cancelled:newer_bar"] > 0
 
 
 # --- killed again during the restart, at every restart step ---------------------------
 
 
-@pytest.mark.parametrize("downtime", [0, 3], ids=["no-downtime", "several-bars"])
+@pytest.mark.slow
+@pytest.mark.parametrize("downtime", [0, 3], ids=["no-downtime", "several-instants"])
 @pytest.mark.parametrize("mode", MODES)
 def test_killed_again_at_every_restart_step_ends_as_one_restart_would(
     mode: PositionMode, downtime: int, paths: sc.StorePaths
@@ -269,7 +278,7 @@ def test_killed_again_at_every_restart_step_ends_as_one_restart_would(
     base = sc.run(mode, paths())
     failures, steps_seen = [], set()
     for point in _kill_points(base):
-        first = Death(point, downtime_bars=downtime)
+        first = Death(point, downtime_instants=downtime)
         once = sc.run(mode, paths(), deaths=[first])
         expected = sc.comparable(base if downtime == 0 else once)
         steps = [q for q in once.points if q.name in RESTART_STEPS and q.restart == 1]
@@ -285,6 +294,7 @@ def test_killed_again_at_every_restart_step_ends_as_one_restart_would(
         assert steps_seen == set(RESTART_STEPS)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", MODES)
 def test_killed_twice_in_the_main_loop_equals_the_uninterrupted_run(
     mode: PositionMode, paths: sc.StorePaths
@@ -363,7 +373,7 @@ def test_a_saved_close_whose_position_was_stopped_while_down_is_cancelled(
         paths(),
         the_bars=bars,
         the_strategy=strategy,
-        deaths=[Death(Point("intent_recorded", 1, 0), downtime_bars=1)],
+        deaths=[Death(Point("intent_recorded", 1, 0), downtime_instants=1)],
     )
     close = _intent_at(result, 1).data["orders"]
     assert [o["kind"] for o in close] == ["close"]
@@ -405,7 +415,7 @@ def test_an_old_opening_order_is_cancelled_and_its_target_sized_again(
         paths(),
         the_bars=bars,
         the_strategy=ScriptedTargets(sc.script(CANCEL_SCRIPT, {})),
-        deaths=[Death(Point("intent_recorded", 1, 0), downtime_bars=1)],
+        deaths=[Death(Point("intent_recorded", 1, 0), downtime_instants=1)],
     )
     increase = _intent_at(result, 1).data["orders"]
     (cancelled,) = _of(result, "order_cancelled")
@@ -428,7 +438,7 @@ def test_a_stop_move_attempt_without_an_outcome_plans_orders_only_without_a_newe
 ) -> None:
     """Operator decision 1: killed after gold t2's attempt, before any stop is
     sent. No downtime: the stops are moved and the 0.10 increase planned and
-    sent, as uninterrupted. One bar of downtime (EURUSD t2 closes, a newer
+    sent, as uninterrupted. One instant of downtime (instant 3 closes, a newer
     bar): the stops are moved, the outcome recorded, the increase skipped."""
     point = Point("attempt_recorded", 4, 0)
     base = sc.run(mode, paths())
@@ -436,13 +446,15 @@ def test_a_stop_move_attempt_without_an_outcome_plans_orders_only_without_a_newe
     assert sc.comparable(finished) == sc.comparable(base)
     assert _intent_at(finished, 4).data["orders_skipped"] is False
 
-    skipped = sc.run(mode, paths(), deaths=[Death(point, downtime_bars=1)])
+    skipped = sc.run(mode, paths(), deaths=[Death(point, downtime_instants=1)])
     outcome = _intent_at(skipped, 4)
     assert outcome.data["orders_skipped"] is True
     assert outcome.data["orders"] == []
     assert set(outcome.data["stop_move"]["tickets"].values()) == {"moved"}
     assert not [o for o in skipped.orders if o.intent_id == outcome.data["intent_id"]]
-    assert [r.data["bar"]["position"] for r in _of(skipped, "bar_skipped")] == [4]
+    # Instants (operator, 2026-12-23): every undecided bar of instant 2 is
+    # skipped -- gold's bar 4 and EURUSD's bar 5 (was [4], one bar down).
+    assert [r.data["bar"]["position"] for r in _of(skipped, "bar_skipped")] == [4, 5]
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -458,7 +470,7 @@ def test_a_stop_move_that_reached_only_some_tickets_is_completed(
     tickets = _intent_at(result, 4).data["stop_move"]["tickets"]
     assert tickets == ({"1": "moved", "3": "moved"} if mode == "hedging" else {GOLD: "moved"})
 
-    later = sc.run(mode, paths(), deaths=[Death(point, downtime_bars=1)])
+    later = sc.run(mode, paths(), deaths=[Death(point, downtime_instants=1)])
     assert _intent_at(later, 4).data["stop_move"]["tickets"] == tickets
 
 
@@ -471,24 +483,34 @@ def test_a_bar_died_in_is_finished_without_a_newer_bar_and_skipped_with_one(
     finished = sc.run(mode, paths(), deaths=[Death(point)])
     assert not _of(finished, "bar_skipped")
 
-    skipped = sc.run(mode, paths(), deaths=[Death(point, downtime_bars=1)])
-    (record,) = _of(skipped, "bar_skipped")
-    assert (record.data["bar"]["position"], record.data["newest"]["position"]) == (8, 9)
+    # One INSTANT down (operator, 2026-12-23): instant 5 (bars 10, 11) closes.
+    # Every undecided bar of instant 4 is skipped -- gold's 8 and EURUSD's 9 --
+    # and the saved closes are sent after the restart, so they fill at gold's
+    # next bar, 12. (Was: one record (8, newest 9), fills at bar 10, when
+    # downtime counted bars.)
+    skipped = sc.run(mode, paths(), deaths=[Death(point, downtime_instants=1)])
+    records = _of(skipped, "bar_skipped")
+    assert [(r.data["bar"]["position"], r.data["newest"]["position"]) for r in records] == [
+        (8, 11),
+        (9, 11),
+    ]
     closes = [o["client_order_id"] for o in _intent_at(skipped, 8).data["orders"]]
     fills = {f.client_order_id: f.ts for f in skipped.fills}
     bars = sc.bars()
-    assert [fills[cid] for cid in closes] == [bars[10].ts_open] * len(closes)
+    assert [fills[cid] for cid in closes] == [bars[12].ts_open] * len(closes)
 
 
 @pytest.mark.parametrize("mode", MODES)
 def test_bars_missed_while_down_are_never_decided(mode: PositionMode, paths: sc.StorePaths) -> None:
-    """Killed after bar 3's watermark, four bars down: bar 4 is recorded as
-    skipped, 5-7 are named by the restart record, and none is decided."""
+    """Killed after bar 3's watermark (the end of instant 1), two instants down
+    (bars 4-7): every bar of instant 2 is recorded as skipped (was bar 4 only,
+    when downtime counted bars), instant 3 is named by the restart record, and
+    none is decided."""
     result = sc.run(
-        mode, paths(), deaths=[Death(Point("watermark_recorded", 3, 0), downtime_bars=4)]
+        mode, paths(), deaths=[Death(Point("watermark_recorded", 3, 0), downtime_instants=2)]
     )
     assert not [r for r in _intents(result) if 4 <= r.data["bar"]["position"] <= 7]
-    assert [r.data["bar"]["position"] for r in _of(result, "bar_skipped")] == [4]
+    assert [r.data["bar"]["position"] for r in _of(result, "bar_skipped")] == [4, 5]
     (restart,) = _of(result, "restart")
     assert restart.data["newest"]["position"] == 7
 
@@ -512,8 +534,8 @@ def test_an_unexplained_ticket_at_the_venue_halts_before_anything_is_sent(
         )
 
     path = paths()
-    # Down over bars 3 (EURUSD) and 4 (gold), where the hand order fills.
-    death = Death(Point("intent_recorded", 2, 0), downtime_bars=2, during_downtime=by_hand)
+    # Down over instant 2 (bars 4 and 5); the hand order fills at gold's bar 4.
+    death = Death(Point("intent_recorded", 2, 0), downtime_instants=1, during_downtime=by_hand)
     with pytest.raises(UnexplainedPositionError, match="by-hand-1"):
         sc.run(mode, path, deaths=[death])
     with FileStateStore.open(path, manifest_hash=sc.TEST_IDENTITY) as store:

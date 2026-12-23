@@ -1,15 +1,16 @@
 # Current State
 
 **Last session:** 2026-12-23 (**PC.4c designed, then BUILT (WIP)**: operator decisions
-A-F, 1201 passed, 1 failed awaiting the operator, breaks predicted not run; see "PC.4c --
-the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
+A-F; then whole instants before decisions (the look-ahead fix); breaks predicted, not
+run; see "PC.4c -- the restart: design"); 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
 3c.1 2026-11-19; 3c.2 and 3c.3 2026-11-23; **3c.4 (the phase 3 exit) 2026-11-25.**
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
 2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
 PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) designed and built 2026-12-23,
-WIP: one test awaiting the operator, breaks R1-R23 predicted, not run**; then PC.5 (exit);
+WIP: whole instants before decisions built, breaks R1-R24 predicted, not run**; then PC.5
+(exit);
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
@@ -949,6 +950,96 @@ tests/golden/test_restart_decisions.py; h/n = hedging/netting; "x2" = both modes
   undone x2, B never sent x2, B refused x2 (no halt).
 - **R23 the feature warm-up skipped on restart** (features not fed on restart; deciding
   bars still are): **2** -- TD test_a_rolling_feature x2.
+
+**PC.4c review 2 (operator, 2026-12-23).** Breaks NOT run yet. Answers: the rejected stop
+move expects ticket 1 `rejected`, the rest `not_sent` -- **the scenario holds THREE gold
+tickets at t3 (1, 3 and 4, t2's increase), so the expectation is {1: rejected, 3:
+not_sent, 4: not_sent}; ticket 4 was added by Claude, following the rule (nothing sent
+after a refusal) -- operator to confirm.** Rule E as built: approved. A `slow` marker for
+the exhaustive loops, left out of the default run; the full run before any commit that
+completes a step (both commands in CLAUDE.md).
+
+**Operator decision, 2026-12-23: whole instants before decisions** (the look-ahead fix,
+moved forward from the orchestrator list; spec v3.17). An INSTANT is every bar with the
+same close time. (1) The venue processes every bar of the instant; then the engine records
+all its events and updates all features and latest bars; only then does the strategy
+decide, bar by bar, in the stated order. (2) No order may fill at, and no stop may trigger
+from, a price earlier than the decision that created it: the engine halts
+(`LookAheadError`). (3) Restart: "newer" means a later close time; an unfinished instant is
+finished only if no later instant has closed, otherwise every undecided bar in it is
+recorded as skipped; downtime in tests counts instants.
+- **Tests first** (`tests/golden/test_instants.py`, both modes): gold's bar decides EURUSD
+  and it fills at EURUSD's NEXT open; a stop moved on gold's bar is not triggered by
+  EURUSD's earlier low; reversing the symbol order gives the same fills per symbol, final
+  equity and profit; the first decision of an instant sees every symbol's latest close;
+  an order or a stop from before its decision halts (bars of different lengths); killed
+  between two symbols' decisions (finished, or the rest skipped); killed at every point of
+  every instant, with and without downtime (slow). **Shown failing: 20** (14 new, and the
+  six restart tests restated for instants). **The every-point-inside-an-instant loop
+  PASSED against the pre-build code** (the old loop is consistent with itself): recorded as
+  never seen failing.
+- **Built:** `_Run.instant_of`; `run_bars` by instant (`bar_start` and `event_recorded` once
+  per instant, at its first bar; decisions, `bar_decided` and the watermark per bar); the
+  look-ahead check on every fill event (an order against its decision's close; a stop
+  against when it was set -- the fill that attached it or the decision that moved it);
+  restart by close time, skipping every undecided bar of an unfinished instant; a saved
+  opening order is cancelled after a bar of its symbol with a LATER close; downtime ticks
+  whole instants (`Death.downtime_instants`).
+- **No price, lot, fee or P&L figure changed in any test**, single- or multi-instrument.
+- **Expectations changed (none a figure):**
+  - TR test_each_kind_of_state[hedging]: the stop-move tickets (operator answer, above).
+  - Downtime counted in instants (decision 3): `Death.downtime_bars` -> `downtime_instants`;
+    loop ids "one-bar"/"several-bars" -> "one-instant"/"several-instants"; TR
+    test_a_stop_move_attempt_without_an_outcome: skipped bars [4] -> [4, 5]; TR
+    test_a_bar_died_in_is_finished...: one `bar_skipped` (8, newest 9) -> two, (8, 11) and
+    (9, 11), and the saved closes fill at bar 12's open instead of bar 10's (same price,
+    2000); TR test_bars_missed_while_down: 4 bars -> 2 instants, skipped [4] -> [4, 5]; TR
+    test_an_unexplained_ticket: 2 bars -> 1 instant (assertions unchanged).
+  - TD test_e_a_stop_changed_at_the_venue_while_down_halts: killed at bar 7 instead of bar 2
+    (assertions unchanged): a whole instant down now fills bar 2's gold order, whose stop
+    overwrote the hand-moved one under netting, so the fixture could no longer show E.
+  - tests/golden/test_sizer_wiring.py test_a_target_for_a_symbol_with_no_bar_yet_waits:
+    silver's first bar moved from instant 0 to instant 1 (orders 0.20 and 0.40 and the one
+    note unchanged): with whole instants, silver's instant-0 bar is already there when
+    gold's bar is decided.
+  - Check `problems_after_downtime`: "an opening order never fills late" back to clock time
+    (first bar of its symbol opening at or after the decision's close), the rule of
+    decision (2); the processing-order version of review 1 accepted the same-instant fill.
+- **Suite, full run (`uv run pytest -m "not requires_mt5"`): 1220 passed, 0 failed, 1 skipped, 5 min 23 s. Quick run (`uv run pytest`, slow loops left out): 1191 passed, 1 skipped, 42 s.**
+
+**Breaks rechecked 2026-12-23 against the instant build (NOT run).** Originals above stand;
+the recheck is beside each. TI = tests/golden/test_instants.py.
+- R1: 24 -> **26**: + TI test_killed_at_every_point_inside_every_instant[no-downtime] x2
+  (killed mid-bar, the bar is re-decided). TI killed-between passes: finishing starts at
+  the first undecided bar, which has no saved intent.
+- R2: 61 -> **67**: + TI killed-between x2, TI every-point x4. (E's new point still fails:
+  the first known fill halts.)
+- R3: 48 -> **54**: + TI killed-between x2 (hedging: the ledger raises; netting: the
+  doubled ledger moves EURUSD's later stop-out), TI every-point x4.
+- R4: 8 -> **8**, unchanged: the one-instant loops check no cancellation count.
+- R10: 46 -> **52**: + TI killed-between x2, TI every-point x4 (rule E on the ledger's
+  missing stops).
+- R12: 10 -> **12**: + TI every-point[no-downtime] x2 (gold's rejected move at bar 6, then
+  the EURUSD decision on the same bar).
+- R13: 2 -> **2**, unchanged.
+- R14: 3 -> **4**: TR test_each_kind_of_state[hedging] now passes at baseline, so it fails
+  under the break too.
+- R16: 10 -> **16**: one INSTANT down now brings a newer bar of every symbol, so + TR
+  downtime[one-instant] x2, TD costs loop[one-instant] x2, TI every-point[one-instant] x2.
+- R17: 38 -> **26**: the basket (4), phase 3 exit basket (4) and _BothLong (4) runs no longer
+  fail -- every leg is now decided on the instant's first bar, and the skipped decisions on
+  the next bar would have been held anyway. Still: test_intent_ids x8, the four _GoldPerCall
+  tests x2 modes x2 wirings (16), TR test_the_scenario_reaches_every_case x2.
+- R21: 6 -> **6**; R22: 6 -> **6**; R23: 2 -> **2** (all gold-only fixtures).
+- **R24 decisions made before the rest of the instant is processed** (`run_bars`: each bar
+  ticked, recorded, fed and decided before the next bar of its instant -- the old flow;
+  the look-ahead check kept): **16** -- TI fills-at-the-next-open x2 (EURUSD has no bar yet:
+  nothing ordered), stop-not-triggered x2 and symbol-order x2 (the look-ahead check halts),
+  first-decision-sees-every-close x2 (stale equity), every-point x4 (its base run halts);
+  TD test_two_targets x2 (halts); test_sizer_wiring test_a_target_for_a_symbol_with_no_bar_
+  yet_waits x2 wirings (a second note at instant 1). Predicted to pass: the main scenario's
+  runs (each symbol decides only itself), the baskets, the stop wiring, the two
+  look-ahead halt tests, TI killed-between.
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 
@@ -2995,6 +3086,15 @@ Earlier: a 2026-09-11 reading existed but its file was lost with the old laptop;
 fragments survive in this file (e.g. XAGUSD short +0.5 then). Not used as history.
 
 ## Phase 7 notes
+
+- **Stops on one symbol can differ** (operator, 2026-12-23): live, the venue could move one
+  ticket's stop and refuse the next, leaving different stops on one symbol (the backtest
+  never does: it judges every ticket on the same price). Rule E would then halt a restart.
+- **A late or missing bar within an instant** (operator, 2026-12-23): live, decide how long
+  to wait when one symbol's bar for an instant is late or missing before the instant is
+  decided.
+- **Reducing exposure must not simply be dropped** (operator decision D, 2026-12-23): live,
+  a saved close that could close only part of its lots needs a rule; the backtest halts.
 
 - **Commission reconciliation against the venue** (operator, 2026-11-23). The engine
   charges commission exactly; MT5 rounds each deal's commission to the nearest cent,

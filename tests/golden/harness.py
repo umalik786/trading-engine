@@ -163,8 +163,8 @@ TEST_IDENTITY = "c4" * 32  # open case 1: the identity of every test store
 # Every named place in one bar where a test may kill the engine, in the order
 # an uninterrupted bar reaches them.
 DEATH_POINTS: tuple[str, ...] = (
-    "bar_start",  # the venue has ticked the bar; nothing of it recorded
-    "event_recorded",  # after one venue_event record (occurrence: the nth of the bar)
+    "bar_start",  # the venue has ticked every bar of the instant; nothing recorded
+    "event_recorded",  # after one venue_event record (the nth of the instant)
     "attempt_recorded",  # after a stop_move_attempt record, before any stop is sent
     "stop_modified",  # after the venue answered one ticket's stop move
     "intent_recorded",  # after an intent record, before any of its orders is sent
@@ -205,12 +205,13 @@ class Point:
 @dataclass(frozen=True)
 class Death:
     """Kill the engine the first time `at` is reached; the venue then goes
-    through `downtime_bars` bars alone (cut at the end of the data).
+    through `downtime_instants` whole INSTANTS alone -- every bar sharing a
+    close time (operator, 2026-12-23) -- cut at the end of the data.
     `during_downtime`, if given, is done to the venue at the START of the
     downtime, so the downtime bars can fill what it sends."""
 
     at: Point
-    downtime_bars: int = 0
+    downtime_instants: int = 0
     during_downtime: Callable[[SimVenue], None] | None = None
 
 
@@ -236,6 +237,11 @@ class PartialCloseError(RestartHaltError):
 class StopMismatchError(RestartHaltError):
     """Operator decision E: a resolved restart left a venue ticket's stop
     different from the engine's stop in force for its symbol."""
+
+
+class LookAheadError(RuntimeError):
+    """An order filled at, or a stop triggered from, a price earlier than the
+    decision that created it (operator decision, 2026-12-23): halt."""
 
 
 class StopRestoreRefusedError(RestartHaltError):
@@ -456,9 +462,11 @@ def run_backtest(  # noqa: PLR0912, PLR0913, PLR0915 -- one argument per compone
                 state.close()  # as a dead process's handle and lock are released
                 if death.during_downtime is not None:
                     death.during_downtime(venue)
-                for _ in range(death.downtime_bars):
+                for _ in range(death.downtime_instants):  # whole instants
                     if venue.ticked < len(run.bars):
-                        venue.tick(run.bars[venue.ticked])
+                        first, last = run.instant_of(venue.ticked)
+                        for k in range(first, last + 1):
+                            venue.tick(run.bars[k])
                 components = copy.deepcopy(pristine)
                 fresh = False
                 run.life += 1
@@ -484,6 +492,20 @@ class _Run:
     points: list[Point] = field(default_factory=list)
     restart_states: list[dict[str, Any]] = field(default_factory=list)
     _counts: dict[tuple[str, int, int], int] = field(default_factory=dict)
+    _instants: list[tuple[int, int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # An INSTANT is every bar with the same close time (operator decision,
+        # 2026-12-23): consecutive bars of the stream sharing a close time.
+        start = 0
+        for k in range(1, len(self.bars) + 1):
+            if k == len(self.bars) or self.bars[k].ts_close != self.bars[start].ts_close:
+                self._instants += [(start, k - 1)] * (k - start)
+                start = k
+
+    def instant_of(self, position: int) -> tuple[int, int]:
+        """The first and last stream positions of `position`'s instant."""
+        return self._instants[position]
 
     def point(self, name: str, bar_index: int) -> None:
         key = (name, bar_index, self.life)
@@ -588,6 +610,9 @@ class _Engine:
         self._sizer_notes: list[SizingNote] = []
         self._rejections: list[Rejection] = []
         self._latest_bar: dict[str, Bar] = {}
+        # Each ticket's stop was set no earlier than this: the fill that
+        # attached it, or the decision that moved it (the look-ahead check).
+        self._stop_since: dict[str, datetime] = {}
         self._next = 0
         self._finishing: int | None = None
 
@@ -601,7 +626,7 @@ class _Engine:
     def _write(self, record_type: str, data: Mapping[str, Any]) -> None:
         self._absorb(self._store.append(record_type, data), rebuild=False)
 
-    def _absorb(self, record: Record, *, rebuild: bool) -> None:  # noqa: PLR0912 -- one branch per record type
+    def _absorb(self, record: Record, *, rebuild: bool) -> None:  # noqa: PLR0912, PLR0915 -- one branch per record type
         data = record.data
         for effect in data.get("effects", []):
             op = effect["op"]
@@ -628,7 +653,11 @@ class _Engine:
             self._cursor = data["cursor"]
             event = data["event"]
             if event["kind"] == "fill":
-                self._ledger.apply_fill(Fill(**event["fill"]))
+                fill = Fill(**event["fill"])
+                self._ledger.apply_fill(fill)
+                placed = self._order_of.get(fill.client_order_id)
+                if fill.trigger == "order" and placed and placed[1]["stop_loss"] is not None:
+                    self._stop_since[fill.ticket] = fill.ts
             else:
                 self._rejections.append(Rejection(**event["rejection"]))
         elif kind == "stop_move_attempt":
@@ -636,6 +665,9 @@ class _Engine:
         elif kind == "intent":
             self._attempts.pop(data["intent_id"], None)
             self._intents[data["intent_id"]] = dict(data)
+            for ticket, result in ((data["stop_move"] or {}).get("tickets") or {}).items():
+                if result in ("moved", "restored"):
+                    self._stop_since[ticket] = data["bar"]["ts_close"]
             for order in data["orders"]:
                 self._order_of[order["client_order_id"]] = (data["intent_id"], order)
                 self._status[order["client_order_id"]] = "unsent"
@@ -705,7 +737,13 @@ class _Engine:
                     f"the venue filled order {fill.client_order_id} (ticket {fill.ticket}), "
                     "which no saved intent placed"
                 )
-            _, order = self._order_of[fill.client_order_id]
+            intent_id, order = self._order_of[fill.client_order_id]
+            decided = self._intents[intent_id]["bar"]["ts_close"]
+            if fill.ts < decided:
+                raise LookAheadError(
+                    f"order {fill.client_order_id} filled at {fill.ts.isoformat()}, a price from "
+                    f"before its decision at {decided.isoformat()}"
+                )
             held = {fill.ticket: before.quantity if before is not None else Decimal(0)}
             self._accounts.record_fills([fill], held)
             own.append(
@@ -727,6 +765,12 @@ class _Engine:
         if before is None or fill.ticket not in self._links:
             raise UnexplainedPositionError(
                 f"the venue stopped ticket {fill.ticket}, which no saved intent opened"
+            )
+        since = self._stop_since.get(fill.ticket)
+        if since is not None and fill.ts < since:
+            raise LookAheadError(
+                f"ticket {fill.ticket} stopped at {fill.ts.isoformat()}, a price from before its "
+                f"stop was set at {since.isoformat()}"
             )
         attempt = self._pending_attempt(fill.symbol)
         if attempt is not None and fill.ticket in attempt["tickets"]:
@@ -765,19 +809,30 @@ class _Engine:
         self._features.update(bar)
 
     def run_bars(self) -> None:
-        bars = self._run.bars
-        for position in range(self._next, len(bars)):
-            if self._venue.ticked <= position:
-                self._venue.tick(bars[position])
-            self._process_bar(position)
+        """Instant by instant (operator decision, 2026-12-23): the venue
+        processes every bar of the instant; the engine then records all its
+        events and feeds every bar to the features and the deciding bars; only
+        then is each bar decided, in the stated order. A restart that finishes
+        an instant starts at its first undecided bar."""
+        run, venue = self._run, self._venue
+        position = self._next
+        while position < len(run.bars):
+            first, last = run.instant_of(position)
+            if self._finishing != position:
+                for k in range(first, last + 1):
+                    if venue.ticked <= k:
+                        venue.tick(run.bars[k])
+                self._point("bar_start", first)
+                self._apply_new_events("event_recorded", first)
+                for k in range(first, last + 1):
+                    self._feed(k)
             self._finishing = None
+            for k in range(position, last + 1):
+                self._decide_bar(k)
+            position = last + 1
 
-    def _process_bar(self, j: int) -> None:
+    def _decide_bar(self, j: int) -> None:
         bar = self._run.bars[j]
-        if self._finishing != j:
-            self._point("bar_start", j)
-            self._apply_new_events("event_recorded", j)
-            self._feed(j)
         snapshot = self._features.snapshot()
         targets = (
             self._strategy.on_bar(bar, snapshot, self._venue.portfolio)
@@ -992,12 +1047,14 @@ class _Engine:
             self._absorb(record, rebuild=True)
         if self._buffer:
             raise RuntimeError("rebuilding the store reported changes; it must report none")
-        venue = self._venue
+        venue, bars = self._venue, self._run.bars
         newest = venue.ticked - 1
         for position in range(newest + 1):  # warm-up: features and deciding bars
             self._feed(position)
-        after = self._watermark + 1  # the bar the engine died in, if it closed
-        newer = after < newest  # a bar later than it has closed too
+        # The first undecided bar, and whether a LATER INSTANT (a later close
+        # time, not a later bar of the same instant) has closed since.
+        after = self._watermark + 1
+        newer = after <= newest and bars[newest].ts_close > bars[after].ts_close
         self._point("restart_opened", newest)
         self._write(
             "restart",
@@ -1023,9 +1080,11 @@ class _Engine:
                     attempt=attempt,
                     names=("", "restart_stop_modified", "restart_outcome_recorded"),
                 )
-        if newer and after not in self._skipped:
-            self._write("bar_skipped", {"bar": self._ref(after), "newest": self._ref(newest)})
-            self._point("restart_bar_skipped", newest)
+        if newer:  # every undecided bar of the unfinished instant
+            for k in range(after, self._run.instant_of(after)[1] + 1):
+                if k not in self._skipped:
+                    self._write("bar_skipped", {"bar": self._ref(k), "newest": self._ref(newest)})
+                    self._point("restart_bar_skipped", newest)
         self._resolve_saved_orders(newest)
         self._check_stops()
         self._point("restart_done", newest)
@@ -1142,8 +1201,11 @@ class _Engine:
                         continue
                 else:
                     decided = data["bar"]["position"]
-                    symbol = order["symbol"]
-                    if any(bars[k].symbol == symbol for k in range(decided + 1, newest + 1)):
+                    symbol, at = order["symbol"], bars[decided].ts_close
+                    if any(
+                        bars[k].symbol == symbol and bars[k].ts_close > at
+                        for k in range(decided + 1, newest + 1)
+                    ):
                         self._book.forget_sizing(symbol)
                         self._cancel(client_order_id, "newer_bar", newest)
                         continue

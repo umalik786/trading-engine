@@ -41,7 +41,7 @@ These are design principles from the spec, restated here because they are the on
 
 ## Current state
 
-**Phase: 3 — COMPLETE 2026-11-25. 3a (spread, commission) complete 2026-10-01; 3b (overnight financing) complete 2026-10-02. FTMO swap config updated to the 2026-11-17 readings (proposal (c), applied 2026-11-19). 3c.0 (bar spread is the minimum) and 3c.1 (slippage) complete 2026-11-19. 3c.2 (spread correction) complete 2026-11-23: hand figures matched, all six breaks exact. XAGUSD's earliest table and backtest is about mid-2024 (option (a), 2026-11-23; see `docs/state.md`). 3c.3 (sizer) complete 2026-11-23. 3c.4 (phase 3 exit) complete 2026-11-25: all 14 hand figures matched, all six breaks exact. Position conventions: PC.0-PC.2 complete 2026-11-25; PC.3 (stop execution, risk distance, stop-out rules) complete 2026-12-22: the operator's four stop figures matched, all thirteen breaks exact by name. Next: PC.4 (persistent store, restartable harness), then PC.5 (exit); then orchestrator design, before phase 4.**
+**Phase: 3 — COMPLETE 2026-11-25. 3a (spread, commission) complete 2026-10-01; 3b (overnight financing) complete 2026-10-02. FTMO swap config updated to the 2026-11-17 readings (proposal (c), applied 2026-11-19). 3c.0 (bar spread is the minimum) and 3c.1 (slippage) complete 2026-11-19. 3c.2 (spread correction) complete 2026-11-23: hand figures matched, all six breaks exact. XAGUSD's earliest table and backtest is about mid-2024 (option (a), 2026-11-23; see `docs/state.md`). 3c.3 (sizer) complete 2026-11-23. 3c.4 (phase 3 exit) complete 2026-11-25: all 14 hand figures matched, all six breaks exact. Position conventions: PC.0-PC.2 complete 2026-11-25; PC.3 (stop execution, risk distance, stop-out rules) complete 2026-12-22: the operator's four stop figures matched, all thirteen breaks exact by name. PC.4a and PC.4b complete 2026-12-22; PC.4c (the restart, and whole instants before decisions) built 2026-12-23, WIP: breaks pending. Then PC.5 (exit); then orchestrator design, before phase 4.**
 
 Last session 2026-11-17: laptop replaced and market data re-extracted, including M1 (new) and a tick sample. FTMO index history before 2021-09-15 (M1/M15) and 2021-01-22 (H1/H4) is not genuinely its timeframe; `bars_genuine_from` in `config/instruments.yaml` guards it. See `docs/state.md`.
 
@@ -70,6 +70,12 @@ See `docs/state.md` for anything more recent than this line.
 **Never edit files with PowerShell `Get-Content`/`Set-Content`.** Use the Edit tool, or a Python script that reads and writes UTF-8 explicitly. PowerShell 5.1 decodes BOM-less UTF-8 as Windows-1252 and writes UTF-8 with a BOM, so a bulk edit silently double-encodes every non-ASCII character and prepends a BOM. The result still parses, still passes its tests, and shows up only as mangled characters in a docstring.
 
 **Never write Windows paths or other backslash text through Python string literals or shell heredocs.** Use forward slashes (`C:/trading/...`), raw strings, or the Edit tool. In an ordinary string, `\t` becomes a tab, `\r` a carriage return and `\202` a control character, so `C:\trading\data\raw` is silently garbled. This happened to the state.md recovery note on 2026-11-24 (fixed in 09d1c2a). **After any scripted edit to a doc, check the file for tabs, carriage returns and control characters before committing.**
+
+**Running the tests (operator, 2026-12-23).**
+- Quick run, while working: `uv run pytest` -- leaves out `requires_mt5` and the `slow`
+  exhaustive restart loops (seconds).
+- Full run: `uv run pytest -m "not requires_mt5"` -- includes the `slow` loops (about six
+  minutes). **Every commit that completes a step needs the full run.**
 
 **When claiming a test passes, be prepared to show it failing.** A test that has never failed may be testing nothing. "Show me this test failing when the thing it checks is broken" is a standing question.
 

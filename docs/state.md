@@ -1,9 +1,8 @@
 # Current State
 
-**Last session:** 2026-12-23 (**PC.4c COMPLETE, and with it PC.4**: operator decisions
-A-F; whole instants before decisions (the look-ahead fix); half-finished instants and bad
-bar streams; breaks round 1: 11 of 15 matched by name; three test gaps closed; round 2:
-all 15 matched by name; see "Break results, second round"). **Next: PC.5 (exit).**
+**Last session:** 2026-12-24 (**PC.5 plan approved; PC.5a built, WIP, awaiting the
+operator's figures**; see "PC.5 plan -- approved 2026-12-24"). 2026-12-23: PC.4c COMPLETE,
+and with it PC.4 (breaks round 2: all 15 matched by name).
 Earlier: 2026-12-22 (PC.3 complete; PC.4a and PC.4b complete);
 before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Phase: 3 COMPLETE 2026-11-25.** 3a complete 2026-10-01; 3b 2026-10-02; 3c.0 and
@@ -11,8 +10,8 @@ before that 2026-11-25 (phase 3 complete; PC.0-PC.2)
 **Position conventions:** PC.0, PC.1, PC.2 complete 2026-11-25; **PC.3 complete
 2026-12-22.** **PC.4** (persistent store, restartable harness) in three stages:
 PC.4a and PC.4b complete 2026-12-22; **PC.4c (the restart) complete 2026-12-23; PC.4
-complete 2026-12-23**; next PC.5
-(exit);
+complete 2026-12-23**; **PC.5 (exit): plan approved 2026-12-24; PC.5a (hand figures)
+built, WIP, awaiting the operator's figures**; then PC.5b, PC.5c;
 then orchestrator design, before phase 4.
 Phase 2 complete 2026-09-30.
 
@@ -1285,6 +1284,69 @@ fails on the new `comparable` assertion. **No missed prediction in round 2.**
 
 **Outcome: PC.4c COMPLETE 2026-12-23, and with it PC.4.** Final full run after the last
 restore (`uv run pytest -m "not requires_mt5"`): 1238 passed, 0 failed, 1 skipped, 6 min 28 s. **Next: PC.5 (exit). Not started.**
+
+### PC.5 plan -- approved 2026-12-24 (operator), with changes to PC.5b
+
+Three stages: **PC.5a** hand figures, **PC.5b** the operator's property tests (in
+`tests/properties/`; Claude writes nothing there), **PC.5c** held breaks. All 13
+recommendations approved:
+1. **The fixture** (one XAUUSD `ScriptedTargets` run, 8 bars, quantity targets; entry,
+   increase, partial close, flip, short stopped on a gap, the consumed target restated, a
+   changed target re-entering, a long stopped inside its fill bar). Bars, targets and the
+   worksheet rules R1-R14 are in `tests/golden/test_position_conventions_exit.py`.
+2. **Costs:** spread 0.50 every bar, slippage fixed 0.10, commission 7.00 per lot ROUND
+   TURN (per side would hide held break 8), financing off, balance 10,000.00.
+3. **Checkpoints at the close of b3 and of b7**; b3 by running bars b0-b3 alone. Without
+   b3, netting-realising-oldest-first is invisible (balances agree once flat).
+4. **Every fill price is checked** as well as the 12 figures (per-ticket realised t1-t4;
+   balance and equity at b3 and b7, both modes).
+5. **Per-ticket realised P&L is worked out by the test from the engine's fills** (R10);
+   no engine change.
+6. **The fixture is also run killed at every point, no downtime, against the same hand
+   figures** (catches held break 9 in PC.5a).
+7. **Import path for `tests/properties/`:** `pythonpath = ["tests/golden"]` in
+   `pyproject.toml` (PC.5b; not done yet).
+8. **Random generator** built by Claude outside `tests/properties/`, with its own tests
+   and a coverage count, Python's seeded `random`, no new library; quantity targets first,
+   weights second.
+9. **Restart property:** no-downtime equality at sampled kill points, `slow`; downtime
+   rule checks later.
+10. **Held break 7 (netting realising oldest first):** a temporary oldest-first ledger in
+    the break runner, predicted before it runs, never committed.
+11. **B6** (netting flip charged on its whole quantity) kept as a SimBroker unit-level
+    break: since decision C no run sends a netting order through zero. The code decision
+    waits for orchestrator design.
+12. **PC.5c runs:** full runs for held breaks 3 (long stop on the ask), 7, and 8 (B5 and
+    B6); the six already covered (B1, B2, P2, P3, P4, R2) only over the new PC.5a tests and
+    the operator's property tests.
+13. **Order:** PC.5a, then the PC.5b helpers, then the operator's properties, then PC.5c.
+
+**Changes to PC.5b (operator):**
+1. **Equity and total P&L across modes: NOT exact equality.** In 1,500 random runs, 37
+   correct ones differed by up to 5E-23, because netting's cost division is rounded to 28
+   digits. Allowed difference: below 0.000000001, no more. Spec §2.10 (Invariants, swap
+   split) and §7.3 corrected: equity was claimed exact.
+2. **Rejections compared by time, symbol, kind and stop**; ids and tickets differ between
+   modes by design.
+3. **Equity compared after every bar**, not only at the end.
+4. **The generator never removes a stop from an open position** (refused by design); its
+   coverage count includes runs where the realised split differs between modes.
+
+**PC.5a built 2026-12-24 (WIP, awaiting operator figures).**
+`tests/golden/test_position_conventions_exit.py`: the fixture; the operator's figures as
+`None` (`FILLS` -- 9 hedging and 8 netting fill prices, beside each fill's designed bar,
+side, lots, ticket and trigger --, `REALISED_BY_TICKET`, `BALANCE_EQUITY`); 11 tests, all
+skipping "awaiting operator figure" BEFORE the engine runs: every fill price x2 modes;
+balance and equity at b3 and at b7 x2 modes (each also checks the fills through its
+checkpoint, and at b7 hedging the per-ticket figures); per-ticket realised (hedging); killed
+at every point without downtime, b3 and b7 x2 modes (`slow`). A mismatch names the figure,
+never the engine's value; a run that raises reports only the exception's type. The module
+calls `harness.run_backtest` (not imported by name), so the golden conftest's two wirings
+do not apply to it. **Checked in scratch, values never printed:** with the engine replaced
+by one that records any call, all 9 test functions skipped and none called it; the fixture
+completes under both modes at both checkpoints, its fills match the designed bar, side,
+lots, ticket and trigger, nothing is rejected, and a run killed mid-way equals the
+uninterrupted one. **Next: the operator's figures.**
 
 ### PC.1 — position book, ticket ledger, SimBroker per mode (built 2026-11-25)
 

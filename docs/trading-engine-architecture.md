@@ -455,9 +455,9 @@ class PositionBook(Protocol):
 | Flip | **two orders, close then open, always** (v3.16, operator decision C; until then one order through zero unless the new target had a stop) | close every ticket, then open the new direction: two orders, closes first |
 | Realised P&L | average cost (one bounded division on partial closes) | per ticket: (close − open) × lots × contract size, no division |
 
-**Invariants.** The engine never holds both directions in one symbol, under either mode; the ledger asserts it and a breach halts. Under both modes equity and total P&L are identical for any sequence of targets; only the realised/unrealised split differs (average cost against oldest-first), so a limit anchored to balance (§6.5) depends on the mode.
+**Invariants.** The engine never holds both directions in one symbol, under either mode; the ledger asserts it and a breach halts. Under both modes equity and total P&L are identical for any sequence of targets; only the realised/unrealised split differs (average cost against oldest-first), so a limit anchored to balance (§6.5) depends on the mode. *Corrected 2026-12-24 (operator, PC.5 plan): identical to within 0.000000001, not exactly. In 1,500 random runs, 37 correct ones differed by up to 5E-23, because netting's cost-basis division is rounded to 28 digits.*
 
-**Swap on a partly closed ticket** is split in proportion to the lots closed until the venue check in `docs/state.md` (Blocked) says how MT5 books it. That split is a division, bounded as the netting cost-basis one is: the remainder is defined by subtraction, so equity is exact.
+**Swap on a partly closed ticket** is split in proportion to the lots closed until the venue check in `docs/state.md` (Blocked) says how MT5 books it. That split is a division, bounded as the netting cost-basis one is: the remainder is defined by subtraction. *Corrected 2026-12-24: "so equity is exact" was wrong for the netting division (see Invariants); equity agrees to within 0.000000001.*
 
 **Rebalancing.** A target identical to the one that sized the position (same weight, same stop) is held; a changed target is re-sized from current equity and the difference planned as above. A quantity target always plans the difference.
 
@@ -880,7 +880,7 @@ Written by you, not generated from the same spec that generated the implementati
 - Realised position never exceeds the risk gate's stated maximum, for any random input sequence.
 - Shuffling the *future* portion of a dataset never changes decisions already made (the strongest look-ahead test available).
 - The engine never submits an order when `is_market_open` is False.
-- (v3.12) For any sequence of targets and prices, netting and hedging give identical equity and total P&L; only the realised/unrealised split may differ. Neither ever holds both directions in a symbol.
+- (v3.12) For any sequence of targets and prices, netting and hedging give identical equity and total P&L; only the realised/unrealised split may differ. *(2026-12-24: identical to within 0.000000001 -- netting's cost division rounds at 28 digits -- compared after every bar, not only at the end.)* Neither ever holds both directions in a symbol.
 - (v3.12) No intent id is ever reused, closes of tickets included.
 
 ### 7.4 Golden replays
